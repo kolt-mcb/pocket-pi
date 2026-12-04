@@ -2571,10 +2571,6 @@ function handleHostCmd(cmd: Record<string, unknown>, pi: ExtensionAPI, ws: WebSo
           notifyType: "error",
         }));
       };
-      if (process.platform === "win32") {
-        notifySpawnFailure("Launching saved/new peers from the phone requires a Unix PTY. Open or resume Pi in a Windows Terminal pane instead.");
-        break;
-      }
       // setsid+script provides a fake PTY; detached process survives parent pi exit.
       const logPath = `/tmp/pi-peer-${randomUUID().slice(0, 6)}.log`;
       // Shell-escape the sessionPath and cwd for script -c command string.
@@ -2584,9 +2580,16 @@ function handleHostCmd(cmd: Record<string, unknown>, pi: ExtensionAPI, ws: WebSo
       // Prepend cd into the chosen working directory.
       const shellCmd = escapedCwd ? `cd '${escapedCwd}' && ${piCmd}` : piCmd;
       try {
+        const windows = process.platform === "win32";
+        // Use a real Windows Terminal tab (ConPTY), keeping shell arguments
+        // literal and sharing the host's token/certificate directory and port.
+        const psQuote = (s: string) => `'${s.replace(/'/g, "''")}'`;
+        const psCommand = `$env:HOME=${psQuote(path.resolve(process.env.HOME || "."))}; $env:PI_REMOTE_PORT='${DEFAULT_PORT}'; $env:PI_REMOTE_CONTROL_NO_AUTOSTART='0'; Set-Location -LiteralPath ${psQuote(cwd || process.cwd())} -ErrorAction Stop; & pi${sessionPath ? ` --session ${psQuote(sessionPath)}` : ""}`;
         const child = spawnChild(
-          "setsid",
-          ["script", "-qfc", shellCmd, logPath],
+          windows ? "wt.exe" : "setsid",
+          windows
+            ? ["-w", "0", "new-tab", "--inheritEnvironment", "powershell.exe", "-NoProfile", "-EncodedCommand", Buffer.from(psCommand, "utf16le").toString("base64")]
+            : ["script", "-qfc", shellCmd, logPath],
           {
             detached: true,
             stdio: "ignore",
@@ -2601,7 +2604,7 @@ function handleHostCmd(cmd: Record<string, unknown>, pi: ExtensionAPI, ws: WebSo
           child.unref();
           const peerCwd = cwd || process.cwd();
           const label = sessionPath ? `pi --session ${sessionPath}` : "pi";
-          console.log(`  [*] spawned peer (pid=${child.pid}, log=${logPath}): ${label} [cwd=${peerCwd}]`);
+          console.log(`  [*] launched peer (pid=${child.pid}${windows ? "" : `, log=${logPath}`}): ${label} [cwd=${peerCwd}]`);
           hostBcastClients(JSON.stringify({
             type: "extension_ui_request",
             method: "notify",
