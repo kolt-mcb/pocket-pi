@@ -602,6 +602,7 @@ const MIRROR_SOFT_STEP = 32 * 1024;
 const MIRROR_DEBUG = process.env.PI_REMOTE_DEBUG === "1";
 let mirrorTui: any = null;          // live TUI instance, captured via widget probe
 let lastMirrorFrame: any = null;
+const selfDeliveredFrames = new WeakMap<WebSocket, unknown>();
 let mirrorSeq = 0;
 let mirrorDirty = false;            // a desktop render happened; mirror needs refresh
 let mirrorPump: NodeJS.Timeout | null = null;
@@ -765,7 +766,13 @@ function renderMirrorNow(): boolean {
 function ensureMirrorPump(): void {
   if (mirrorPump) return;
   mirrorPump = setInterval(() => {
-    if (!mirrorDirty || !selfHasMirrorAudience()) return;
+    if (!selfHasMirrorAudience()) return;
+    if (!mirrorDirty) {
+      // A throttled client may have missed the last render. Retry the cached
+      // frame without re-rendering or sending duplicates to caught-up viewers.
+      if (mode === "host" && lastMirrorFrame) sendMirrorFrame();
+      return;
+    }
     const now = Date.now();
     // The scroll-pause and desktop-render defer below exist to protect a HUMAN at
     // the host's interactive terminal. A peer process has no interactive terminal,
@@ -1081,6 +1088,7 @@ function sendMirrorFrame(only?: WebSocket): void {
     if (only.readyState === 1) {
       sendMirrorPayload(only, fullFramePayload());
       mirrorClientState().set(only, { agentId: SELF_AGENT_ID, lines: lastMirrorFrame.lines.slice(), width: lastMirrorFrame.width, height: lastMirrorFrame.height, lastSentAt: Date.now() });
+      selfDeliveredFrames.set(only, lastMirrorFrame);
     }
     return;
   }
@@ -1088,14 +1096,16 @@ function sendMirrorFrame(only?: WebSocket): void {
   const now = Date.now();
   for (const [ws, target] of mirrorTargets()) {
     if (target !== SELF_AGENT_ID || ws.readyState !== 1) continue;
+    const st = mirrorClientState().get(ws);
+    if (st?.agentId === f.agentId && selfDeliveredFrames.get(ws) === lastMirrorFrame) continue;
     const buffered = (ws as any).bufferedAmount ?? 0;
     // Backpressure: skip this client's frame if its send buffer is backed up.
     if (buffered > MIRROR_MAX_BUFFERED) { mirrorDbgDropped++; continue; }
     // Adaptive cadence: hold off if we sent this client a frame more recently
     // than its (backlog-scaled) interval allows — smooth degradation on slow links.
-    const st = mirrorClientState().get(ws);
     if (st && now - st.lastSentAt < clientSendInterval(buffered)) continue;
     sendFrameToClient(ws, f);
+    selfDeliveredFrames.set(ws, lastMirrorFrame);
   }
 }
 
