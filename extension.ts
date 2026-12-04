@@ -709,6 +709,28 @@ function diffRows(oldLines: string[], newLines: string[]): Array<{ i: number; t:
 // second full render at a different width); only the pump and the immediate
 // on-subscribe snapshot invoke it. Uses runtime-reachable private members
 // (render/compositeOverlays/extractCursorPosition/applyLineResets/overlayStack).
+function renderMirrorLines(tui: any, width: number): string[] {
+  // Pi's fullscreen chat viewport uses a growing transcript (basis: 0)
+  // above a fixed input dock. Its unconstrained VStack.render(width) clips
+  // the transcript to its minimum size, hiding replies from the mirror.
+  // Render that transcript and dock separately to preserve the full scrollback.
+  const root = tui.layoutRoot;
+  const entries = root?.entries;
+  if (Array.isArray(entries) && entries.length === 2 &&
+      typeof tui.getPrimaryScrollView === "function" &&
+      entries[0].basis === 0 && entries[0].grow > 0 &&
+      entries[0].component?.primary === true &&
+      typeof entries[0].component?.render === "function" &&
+      typeof entries[1].component?.render === "function") {
+    return [
+      ...entries[0].component.render(width),
+      ...Array(Math.max(0, root.gap ?? 0)).fill(""),
+      ...entries[1].component.render(width),
+    ];
+  }
+  return tui.render(width);
+}
+
 function renderMirrorNow(): boolean {
   const tui = mirrorTui;
   if (!tui) return false;
@@ -737,7 +759,7 @@ function renderMirrorNow(): boolean {
     }
     let lines: string[];
     try {
-      lines = tui.render(width);
+      lines = renderMirrorLines(tui, width);
       if (tui.overlayStack?.length > 0) lines = tui.compositeOverlays(lines, width, height);
     } finally {
       if (saved !== undefined) {
