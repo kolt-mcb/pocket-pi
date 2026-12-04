@@ -830,11 +830,20 @@ const MIRROR_TUI_MEMBERS = [
   "compositeOverlays",    // fold open overlays into those lines
   "extractCursorPosition",
   "applyLineResets",
-  "handleInput",          // keys and taps back in
 ] as const;
 
+// Pi 1.x renamed the TUI's terminal input entry point. Prefer the current
+// entry point when available, while keeping older Pi versions working.
+function mirrorInputMethod(tui: any): "handleTerminalInput" | "handleInput" | undefined {
+  if (typeof tui?.handleTerminalInput === "function") return "handleTerminalInput";
+  if (typeof tui?.handleInput === "function") return "handleInput";
+  return undefined;
+}
+
 function missingTuiMembers(tui: any): string[] {
-  return MIRROR_TUI_MEMBERS.filter((m) => typeof tui?.[m] !== "function");
+  const missing: string[] = MIRROR_TUI_MEMBERS.filter((m) => typeof tui?.[m] !== "function");
+  if (!mirrorInputMethod(tui)) missing.push("handleTerminalInput/handleInput");
+  return missing;
 }
 
 // Capture composed frames by wrapping the TUI's private doRender
@@ -862,8 +871,9 @@ function attachMirror(tui: any): void {
   // Presence detection: any input that reaches the TUI *not* via
   // injectMirrorInput came from the local terminal — a human is at the desk.
   // The pump uses this to decide whether the desktop still needs protecting.
-  const origHandleInput = tui.handleInput.bind(tui);
-  tui.handleInput = (data: string) => {
+  const inputMethod = mirrorInputMethod(tui)!;
+  const origHandleInput = tui[inputMethod].bind(tui);
+  tui[inputMethod] = (data: string) => {
     if (!injectingInput) lastLocalInputAt = Date.now();
     return origHandleInput(data);
   };
@@ -931,7 +941,11 @@ function injectMirrorInput(data: string): void {
   lastMirrorInputAt = Date.now(); // phone is actively driving; pump skips the defer
   injectingInput = true; // phone input must not read as "human at the desk"
   try {
-    for (const ev of splitInputEvents(data)) mirrorTui?.handleInput?.(ev);
+    const tui = mirrorTui;
+    const inputMethod = mirrorInputMethod(tui);
+    if (inputMethod) {
+      for (const ev of splitInputEvents(data)) tui[inputMethod](ev);
+    }
   } catch { /* never crash on remote input */
   } finally {
     injectingInput = false;
