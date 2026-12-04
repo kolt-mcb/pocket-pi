@@ -2561,6 +2561,20 @@ function handleHostCmd(cmd: Record<string, unknown>, pi: ExtensionAPI, ws: WebSo
     case "spawn_peer": {
       const sessionPath = typeof cmd.sessionPath === "string" ? cmd.sessionPath : "";
       const cwd = typeof cmd.cwd === "string" && cmd.cwd ? cmd.cwd : "";
+      const notifySpawnFailure = (message: string) => {
+        console.warn(`  [!] spawn_peer failed: ${message}`);
+        hostBcastClients(JSON.stringify({
+          type: "extension_ui_request",
+          method: "notify",
+          id: `notify_peer_fail_${Date.now()}`,
+          message: `Couldn't spawn peer: ${message}`,
+          notifyType: "error",
+        }));
+      };
+      if (process.platform === "win32") {
+        notifySpawnFailure("Launching saved/new peers from the phone requires a Unix PTY. Open or resume Pi in a Windows Terminal pane instead.");
+        break;
+      }
       // setsid+script provides a fake PTY; detached process survives parent pi exit.
       const logPath = `/tmp/pi-peer-${randomUUID().slice(0, 6)}.log`;
       // Shell-escape the sessionPath and cwd for script -c command string.
@@ -2580,28 +2594,26 @@ function handleHostCmd(cmd: Record<string, unknown>, pi: ExtensionAPI, ws: WebSo
             cwd: cwd || process.cwd(),
           },
         );
-        child.unref();
-        const peerCwd = cwd || process.cwd();
-        const label = sessionPath ? `pi --session ${sessionPath}` : "pi";
-        console.log(`  [*] spawned peer (pid=${child.pid}, log=${logPath}): ${label} [cwd=${peerCwd}]`);
-        hostBcastClients(JSON.stringify({
-          type: "extension_ui_request",
-          method: "notify",
-          id: `notify_peer_${Date.now()}`,
-          message: sessionPath
-            ? `Resuming saved session as a new peer (cwd: ${peerCwd})…`
-            : `Launching a new pi peer in ${peerCwd}…`,
-          notifyType: "info",
-        }));
+        // ENOENT and similar spawn failures arrive asynchronously, not in
+        // the try/catch below. Handle them before they can terminate the host.
+        child.on("error", (err) => notifySpawnFailure(err.message));
+        child.once("spawn", () => {
+          child.unref();
+          const peerCwd = cwd || process.cwd();
+          const label = sessionPath ? `pi --session ${sessionPath}` : "pi";
+          console.log(`  [*] spawned peer (pid=${child.pid}, log=${logPath}): ${label} [cwd=${peerCwd}]`);
+          hostBcastClients(JSON.stringify({
+            type: "extension_ui_request",
+            method: "notify",
+            id: `notify_peer_${Date.now()}`,
+            message: sessionPath
+              ? `Resuming saved session as a new peer (cwd: ${peerCwd})…`
+              : `Launching a new pi peer in ${peerCwd}…`,
+            notifyType: "info",
+          }));
+        });
       } catch (e: any) {
-        console.warn(`  [!] spawn_peer failed: ${e?.message ?? e}`);
-        hostBcastClients(JSON.stringify({
-          type: "extension_ui_request",
-          method: "notify",
-          id: `notify_peer_fail_${Date.now()}`,
-          message: `Couldn't spawn peer: ${e?.message ?? "unknown error"}`,
-          notifyType: "error",
-        }));
+        notifySpawnFailure(e?.message ?? "unknown error");
       }
       break;
     }
