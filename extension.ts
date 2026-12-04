@@ -2561,6 +2561,16 @@ function handleHostCmd(cmd: Record<string, unknown>, pi: ExtensionAPI, ws: WebSo
     case "spawn_peer": {
       const sessionPath = typeof cmd.sessionPath === "string" ? cmd.sessionPath : "";
       const cwd = typeof cmd.cwd === "string" && cmd.cwd ? cmd.cwd : "";
+      const notifySpawnFailure = (message: string) => {
+        console.warn(`  [!] spawn_peer failed: ${message}`);
+        hostBcastClients(JSON.stringify({
+          type: "extension_ui_request",
+          method: "notify",
+          id: `notify_peer_fail_${Date.now()}`,
+          message: `Couldn't spawn peer: ${message}`,
+          notifyType: "error",
+        }));
+      };
       // setsid+script provides a fake PTY; detached process survives parent pi exit.
       const logPath = `/tmp/pi-peer-${randomUUID().slice(0, 6)}.log`;
       // Shell-escape the sessionPath and cwd for script -c command string.
@@ -2570,9 +2580,16 @@ function handleHostCmd(cmd: Record<string, unknown>, pi: ExtensionAPI, ws: WebSo
       // Prepend cd into the chosen working directory.
       const shellCmd = escapedCwd ? `cd '${escapedCwd}' && ${piCmd}` : piCmd;
       try {
+        const windows = process.platform === "win32";
+        // Use a real Windows Terminal tab (ConPTY), keeping shell arguments
+        // literal and sharing the host's token/certificate directory and port.
+        const psQuote = (s: string) => `'${s.replace(/'/g, "''")}'`;
+        const psCommand = `$env:HOME=${psQuote(path.resolve(process.env.HOME || "."))}; $env:PI_REMOTE_PORT='${DEFAULT_PORT}'; $env:PI_REMOTE_CONTROL_NO_AUTOSTART='0'; Set-Location -LiteralPath ${psQuote(cwd || process.cwd())} -ErrorAction Stop; & pi${sessionPath ? ` --session ${psQuote(sessionPath)}` : ""}`;
         const child = spawnChild(
-          "setsid",
-          ["script", "-qfc", shellCmd, logPath],
+          windows ? "wt.exe" : "setsid",
+          windows
+            ? ["-w", "0", "new-tab", "--inheritEnvironment", "powershell.exe", "-NoProfile", "-EncodedCommand", Buffer.from(psCommand, "utf16le").toString("base64")]
+            : ["script", "-qfc", shellCmd, logPath],
           {
             detached: true,
             stdio: "ignore",
@@ -2580,28 +2597,26 @@ function handleHostCmd(cmd: Record<string, unknown>, pi: ExtensionAPI, ws: WebSo
             cwd: cwd || process.cwd(),
           },
         );
-        child.unref();
-        const peerCwd = cwd || process.cwd();
-        const label = sessionPath ? `pi --session ${sessionPath}` : "pi";
-        console.log(`  [*] spawned peer (pid=${child.pid}, log=${logPath}): ${label} [cwd=${peerCwd}]`);
-        hostBcastClients(JSON.stringify({
-          type: "extension_ui_request",
-          method: "notify",
-          id: `notify_peer_${Date.now()}`,
-          message: sessionPath
-            ? `Resuming saved session as a new peer (cwd: ${peerCwd})…`
-            : `Launching a new pi peer in ${peerCwd}…`,
-          notifyType: "info",
-        }));
+        // ENOENT and similar spawn failures arrive asynchronously, not in
+        // the try/catch below. Handle them before they can terminate the host.
+        child.on("error", (err) => notifySpawnFailure(err.message));
+        child.once("spawn", () => {
+          child.unref();
+          const peerCwd = cwd || process.cwd();
+          const label = sessionPath ? `pi --session ${sessionPath}` : "pi";
+          console.log(`  [*] launched peer (pid=${child.pid}${windows ? "" : `, log=${logPath}`}): ${label} [cwd=${peerCwd}]`);
+          hostBcastClients(JSON.stringify({
+            type: "extension_ui_request",
+            method: "notify",
+            id: `notify_peer_${Date.now()}`,
+            message: sessionPath
+              ? `Resuming saved session as a new peer (cwd: ${peerCwd})…`
+              : `Launching a new pi peer in ${peerCwd}…`,
+            notifyType: "info",
+          }));
+        });
       } catch (e: any) {
-        console.warn(`  [!] spawn_peer failed: ${e?.message ?? e}`);
-        hostBcastClients(JSON.stringify({
-          type: "extension_ui_request",
-          method: "notify",
-          id: `notify_peer_fail_${Date.now()}`,
-          message: `Couldn't spawn peer: ${e?.message ?? "unknown error"}`,
-          notifyType: "error",
-        }));
+        notifySpawnFailure(e?.message ?? "unknown error");
       }
       break;
     }
