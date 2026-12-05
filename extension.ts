@@ -631,17 +631,48 @@ function box(title: string, lines: string[]): string[] {
 // URL is printed plain below the QR as a copy/paste / manual-entry fallback.
 // Terminal-only by design — never injected into the pi conversation (see the
 // startHost listening handler for the rationale).
-function printQrBlock(url: string, heading: string): void {
+//
+// pi 1.0 runs fullscreen by default: console output lands on the alternate
+// screen and the next redraw wipes it, so the QR was never scannable. There the
+// block goes into a widget above the editor instead, cleared once a phone
+// connects (clearQrWidget) or after QR_WIDGET_MS.
+const QR_WIDGET_KEY = "remote-qr";
+const QR_WIDGET_MS = 120_000;
+let qrWidgetTimer: NodeJS.Timeout | null = null;
+function clearQrWidget(): void {
+  if (!qrWidgetTimer) return;
+  clearTimeout(qrWidgetTimer);
+  qrWidgetTimer = null;
+  try { selfUi?.setWidget(QR_WIDGET_KEY, undefined); } catch { /* ignore */ }
+}
+function printQrBlock(url: string, heading: string, preface: string[] = []): void {
   const sep = "━".repeat(50);
-  console.log();
-  console.log(sep);
-  console.log(`  ${heading}\n`);
-  qrcodeTerminal.generate(url, { small: true }, (qr: string) => {
-    console.log(qr);
-    console.log();
-    console.log(`  ${url}`);
-    console.log(`${sep}\n`);
-  });
+  let qr = "";
+  qrcodeTerminal.generate(url, { small: true }, (out: string) => { qr = out; });
+  const lines = [...preface, "", sep, `  ${heading}`, "", ...qr.split("\n"), "", `  ${url}`, sep];
+  if (selfUi && isViewportTui(mirrorTui)) {
+    try {
+      // A component, not a string[]: pi caps string-array widgets at a few
+      // lines, which cut the QR off below its heading. Lines are plain text, so
+      // hard-wrapping by length keeps the long URL whole on narrow terminals.
+      const widgetLines = [...lines, "  (hides when a phone connects)"];
+      selfUi.setWidget(QR_WIDGET_KEY, () => ({
+        render: (width: number) => widgetLines.flatMap((l) => {
+          const chars = [...l];
+          if (width <= 0 || chars.length <= width) return [l];
+          const out: string[] = [];
+          for (let i = 0; i < chars.length; i += width) out.push(chars.slice(i, i + width).join(""));
+          return out;
+        }),
+        invalidate: () => {},
+      }));
+      if (qrWidgetTimer) clearTimeout(qrWidgetTimer);
+      qrWidgetTimer = setTimeout(clearQrWidget, QR_WIDGET_MS);
+      qrWidgetTimer.unref?.();
+      return;
+    } catch { /* widget API unavailable — fall through to the terminal */ }
+  }
+  console.log(lines.join("\n") + "\n");
 }
 
 // The label the app shows for this session. Mirrors pi's /resume list:
@@ -876,6 +907,28 @@ function bumpInlineImageVer(): void {
   (globalThis as any).__piRemoteInlineImagesVer = inlineImageVer() + 1;
 }
 
+// pi 1.0 made fullscreen (TuiAltScreen) the default. Fullscreen keeps the same
+// components mounted as the TUI's children, but installs a viewport layout root
+// and routes render() through it — and the layout's transcript ScrollView needs
+// a height, so render(width) alone drops the whole conversation and leaves the
+// phone with just the editor and footer. The phone does its own scrolling and
+// wants the full document, which is exactly the children concatenated — the
+// same thing TuiMainScreen.render() returns.
+const VIEWPORT_TUI = Symbol.for("@earendil-works/pi-tui/viewport");
+function isViewportTui(tui: any): boolean {
+  try { return tui?.[VIEWPORT_TUI] === true || typeof tui?.setLayoutRoot === "function"; } catch { return false; }
+}
+function renderDocument(tui: any, width: number): string[] {
+  const containerRender = (Container as any)?.prototype?.render;
+  if (isViewportTui(tui) && typeof containerRender === "function") return containerRender.call(tui, width);
+  return tui.render(width);
+}
+/** Desktop user is scrolled back into history (main-screen slice or fullscreen viewport). */
+function desktopScrolledBack(tui: any): boolean {
+  if ((tui?.scrollSliceStart ?? -1) >= 0) return true;
+  try { return isViewportTui(tui) && tui.isFollowingOutput === false; } catch { return false; }
+}
+
 // Walk the TUI's component tree, descending ONLY through vanilla Containers
 // (render === Container.prototype.render, i.e. pure child concat — Box and
 // friends override render and are treated as leaves). Returns the full cooked
@@ -898,14 +951,15 @@ function renderCookedLines(tui: any, width: number, echoOnly = false): string[] 
   // The proxy forwards getPrototypeOf, so resolve the prototype that actually
   // owns render and compare THAT: only a TUI whose render is the vanilla
   // Container concat (TuiMainScreen inherits it) is safe to walk ourselves;
-  // TuiAltScreen (own render: viewport slicing) correctly falls back.
+  // TuiAltScreen overrides render with its viewport layout, but its children
+  // are still the plain document (see renderDocument), so walk those.
   let renderOwner: any = null;
   try {
     for (let proto = Object.getPrototypeOf(tui); proto; proto = Object.getPrototypeOf(proto)) {
       if (Object.prototype.hasOwnProperty.call(proto, "render")) { renderOwner = proto; break; }
     }
   } catch { /* exotic proxy — fall back */ }
-  if (renderOwner?.render !== containerRender) { cookDbg("tui-render-override"); return null; }
+  if (!isViewportTui(tui) && renderOwner?.render !== containerRender) { cookDbg("tui-render-override"); return null; }
   const out: string[] = [];
   const imgVer = inlineImageVer();
   let hits = 0, misses = 0, cookMs = 0, renderMs = 0;
@@ -1004,7 +1058,7 @@ function renderMirrorNow(echoOnly = false): boolean {
       } else if (echoOnly) {
         return false; // echo frames must be cheap — no legacy fallback
       } else {
-        lines = tui.render(width);
+        lines = renderDocument(tui, width);
         if (tui.overlayStack?.length > 0) lines = tui.compositeOverlays(lines, width, height);
         lines = tui.applyLineResets(lines);
         // Swap any "[Image: ...]" text placeholder for the real image escape so
@@ -1057,7 +1111,7 @@ function mirrorPumpTick(): void {
         // ~15×/s fights the scroll for the event loop and thrashes the cache.
         // (Inside the presence gate: scrolling IS local input, and gating here
         // means a session left scrolled-back overnight can't freeze the mirror.)
-        if (((mirrorTui as any)?.scrollSliceStart ?? -1) >= 0) return;
+        if (desktopScrolledBack(mirrorTui)) return;
         // Otherwise, hold off the cache-thrashing phone render while the desktop is
         // actively rendering — unless the mirror has been stale too long. Leave
         // mirrorDirty set so the next tick (after the desktop quiets) picks it up.
@@ -2334,21 +2388,21 @@ function startHost(pi: ExtensionAPI, onBindFail: () => void): void {
     // Banner shows only the compact base address so the box stays narrow and
     // survives split/narrow terminals; the full URL (with token + fingerprint)
     // is printed under the QR by printQrBlock below.
-    console.log("\n" + box("Pocket Pi (host)", [`wss://${ip}:${DEFAULT_PORT}`]).join("\n"));
+    const banner: string[] = ["", ...box("Pocket Pi (host)", [`wss://${ip}:${DEFAULT_PORT}`])];
     // Honest one-line summary of the auth state so the user knows what's
     // protecting (or not protecting) their pi.
     switch (AUTH_TOKEN_SOURCE) {
       case "env":
-        console.log(`  auth: shared-secret token from PI_REMOTE_TOKEN`);
+        banner.push(`  auth: shared-secret token from PI_REMOTE_TOKEN`);
         break;
       case "file":
-        console.log(`  auth: shared-secret token from ${AUTH_TOKEN_FILE}`);
+        banner.push(`  auth: shared-secret token from ${AUTH_TOKEN_FILE}`);
         break;
       case "generated":
-        console.log(`  auth: NEW shared-secret token generated and stored at ${AUTH_TOKEN_FILE}`);
+        banner.push(`  auth: NEW shared-secret token generated and stored at ${AUTH_TOKEN_FILE}`);
         break;
       case "disabled":
-        console.log(`  auth: DISABLED (PI_REMOTE_CONTROL_NO_AUTH=1). Anyone who can reach this port can drive the agent.`);
+        banner.push(`  auth: DISABLED (PI_REMOTE_CONTROL_NO_AUTH=1). Anyone who can reach this port can drive the agent.`);
         break;
     }
     // Channel encryption: self-signed TLS, pinned by SHA-256 fingerprint in the QR.
@@ -2356,8 +2410,8 @@ function startHost(pi: ExtensionAPI, onBindFail: () => void): void {
     // the full fingerprint is in the URL.
     const fpShort = `${TLS_FINGERPRINT.slice(0, 8)}…${TLS_FINGERPRINT.slice(-8)}`;
     const certSrc = TLS.source === "loaded" ? CERT_FILE : `NEW self-signed cert generated and stored at ${CERT_FILE}`;
-    console.log(`  tls:  ${certSrc}`);
-    console.log(`  fingerprint: sha256:${fpShort} (full value pinned in the QR)`);
+    banner.push(`  tls:  ${certSrc}`);
+    banner.push(`  fingerprint: sha256:${fpShort} (full value pinned in the QR)`);
     // Render a QR code the Android app can scan. The Android scanner accepts
     // ws://, wss://, piremote://, and bare host:port; we use ws:// so a
     // generic QR scanner (camera app) also recognises it as a URL.
@@ -2365,7 +2419,7 @@ function startHost(pi: ExtensionAPI, onBindFail: () => void): void {
     // (or any [Remote] status) into the pi conversation — it clutters the chat
     // and, in peer/subagent pis, floods it with noise. The host's terminal is
     // where you scan the code.
-    printQrBlock(url, "Scan this QR with your phone");
+    printQrBlock(url, "Scan this QR with your phone", banner);
   });
 
   server.on("connection", (ws: WebSocket, req: IncomingMessage) => {
@@ -2380,6 +2434,7 @@ function startHost(pi: ExtensionAPI, onBindFail: () => void): void {
     }
     // Default new connection to client; promoted to peer on peer_hello.
     clientConns.add(ws);
+    clearQrWidget(); // paired — the fullscreen QR widget has done its job
     notifyPeersClientCount();
     refreshRemoteStatus();
 
