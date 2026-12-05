@@ -1051,6 +1051,32 @@ function desktopScrolledBack(tui: any): boolean {
 let cookFailedAt = 0;
 const COOK_RETRY_MS = 30_000;
 
+// pi-tui (1.8+) wraps the editor's cursor cell in zero-width APC markers
+// (ESC _pi:fc BEL … ESC _pi:/fc BEL) and resolves them to reverse video in its
+// own doRender, BEFORE applyLineResets. Our mirror runs its own copy of that
+// pipeline, so it must resolve them too or the phone prints them as text. It
+// also drops OSC 133 prompt-zone prefixes, which pi strips at the same point.
+// Returns a new array; never mutates a component's cached render output.
+const MIRROR_CURSOR_MARKER = "\x1b_pi:c\x07";
+const MIRROR_CURSOR_HOLD = "\x1b_pocketpi:c\x07";
+const OSC133_PREFIX_RE = /^(?:\x1b\]133;[ABC](?:\x07|\x1b\\))+/;
+const FAKE_CURSOR_RE = /\x1b_pi:\/?fc\x07/;
+function resolveMirrorMarkers(tui: any, lines: string[]): string[] {
+  let out = lines.map((l) => (l.startsWith("\x1b]133;") ? l.replace(OSC133_PREFIX_RE, "") : l));
+  if (!out.some((l) => FAKE_CURSOR_RE.test(l))) return out;
+  if (typeof tui?.resolveFakeCursors === "function") {
+    try { out = tui.resolveFakeCursors(out); } catch { /* fall through to the manual swap */ }
+  }
+  return out.map((l) => l.replaceAll("\x1b_pi:fc\x07", "\x1b[7m").replaceAll("\x1b_pi:/fc\x07", "\x1b[27m"));
+}
+// applyLineResets (1.8+) deletes the cursor marker, but we locate the cursor
+// only after cooking. Park the marker under a private APC (which survives the
+// normalize step whole) for the duration, then put it back.
+function mirrorLineResets(tui: any, lines: string[]): string[] {
+  const held = lines.map((l) => (l.includes(MIRROR_CURSOR_MARKER) ? l.replaceAll(MIRROR_CURSOR_MARKER, MIRROR_CURSOR_HOLD) : l));
+  return tui.applyLineResets(held).map((l: string) => (l.includes(MIRROR_CURSOR_HOLD) ? l.replaceAll(MIRROR_CURSOR_HOLD, MIRROR_CURSOR_MARKER) : l));
+}
+
 function renderCookedLines(tui: any, width: number, echoOnly = false): string[] | null {
   if (Date.now() - cookFailedAt < COOK_RETRY_MS) return null;
   const containerRender = (Container as any)?.prototype?.render;
@@ -1108,7 +1134,7 @@ function renderCookedLines(tui: any, width: number, echoOnly = false): string[] 
       if (!e || e.src !== src || e.width !== width || e.imgVer !== imgVer) {
         misses++;
         const t1 = Date.now();
-        e = { src, cooked: substituteInlineImages(tui.applyLineResets(src.slice())), width, imgVer, lastCostMs: tr };
+        e = { src, cooked: substituteInlineImages(mirrorLineResets(tui, resolveMirrorMarkers(tui, src))), width, imgVer, lastCostMs: tr };
         cookMs += Date.now() - t1;
         cookedLineCache.set(child, e);
       } else hits++;
@@ -1168,9 +1194,9 @@ function renderMirrorNow(echoOnly = false): boolean {
       } else if (echoOnly) {
         return false; // echo frames must be cheap — no legacy fallback
       } else {
-        lines = renderDocument(tui, width);
+        lines = resolveMirrorMarkers(tui, renderDocument(tui, width));
         if (tui.overlayStack?.length > 0) lines = tui.compositeOverlays(lines, width, height);
-        lines = tui.applyLineResets(lines);
+        lines = mirrorLineResets(tui, lines);
         // Swap any "[Image: ...]" text placeholder for the real image escape so
         // the phone shows show_image_to_phone images inline (the host can't).
         lines = substituteInlineImages(lines);
