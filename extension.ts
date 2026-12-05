@@ -41,7 +41,7 @@ import selfsigned from "selfsigned";
 // state (the terminal capability globals) must come from the static import, or
 // it silently talks to a copy nothing else is using. Measured, not theorised:
 // patching the require()d Markdown/Text produced zero cache hits.
-import { getCapabilities, Markdown, setCapabilities, Text as TuiText } from "@earendil-works/pi-tui";
+import { Box as TuiBox, Container, getCapabilities, Image as TuiImage, Markdown, setCapabilities, Text as TuiText } from "@earendil-works/pi-tui";
 
 // ── Optional: width-keyed render cache (PI_REMOTE_WIDTH_CACHE=1) ─────────
 // pi-tui's Text and Markdown each cache their rendered lines in ONE slot, keyed
@@ -102,9 +102,135 @@ function addWidthCache(Cls: any): boolean {
   return true;
 }
 
+// Image's render cache is a SINGLE slot keyed on the last width drawn — the
+// desktop render and the phone-width mirror render alternate widths, so with a
+// phone attached every render re-encodes every on-screen image's base64 payload
+// (renderImage) from scratch, twice per pump cycle. Same idea as addWidthCache,
+// but Image output also depends on the active image capability (renderMirrorNow
+// forces caps.images="kitty" for the phone render while the desktop keeps its
+// text fallback), so the key is width+capability, not width alone.
+function addImageWidthCache(Cls: any): boolean {
+  if (!Cls?.prototype?.render || Cls.prototype.__rcWidthCached) return false;
+  const origRender = Cls.prototype.render;
+  const origInvalidate = Cls.prototype.invalidate;
+  if (typeof origRender !== "function" || typeof origInvalidate !== "function") return false;
+  Cls.prototype.__rcWidthCached = true;
+  Cls.prototype.invalidate = function (this: any, ...args: any[]) {
+    this.__rcCache?.clear();
+    return origInvalidate.apply(this, args);
+  };
+  Cls.prototype.render = function (this: any, width: number) {
+    const cache: Map<string, string[]> = (this.__rcCache ??= new Map());
+    const key = `${width}:${getCapabilities().images ?? "none"}`;
+    const hit = cache.get(key);
+    if (hit) {
+      cache.delete(key); // refresh recency (Map keeps insertion order)
+      cache.set(key, hit);
+      return hit;
+    }
+    const lines = origRender.call(this, width);
+    if (!cache.has(key) && cache.size >= WIDTH_CACHE_MAX) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
+    }
+    cache.set(key, lines);
+    return lines;
+  };
+  return true;
+}
+
+// A per-instance cache can't help a Text that is built fresh on every render.
+// pi's bash tool does exactly that for its collapsed output preview
+// (truncateToVisualLines wraps the WHOLE output in a throwaway Text to keep the
+// last few lines), and its own memo holds one width — so with a phone attached
+// every bash block in the session re-wraps its full output twice per pump cycle.
+// Measured on a 900-tool-block session: echo 1.2 s at a width differing from
+// the desktop's vs 27 ms at the same width. Text's output is a pure function of
+// (text, paddingX, paddingY, customBgFn, width), so a cache keyed on the text
+// itself is correct by construction. Only large, bg-less texts are cached: small
+// ones are cheap, and bg fns are fresh closures that would never hit.
+const SHARED_TEXT_MIN_CHARS = 2048;
+const SHARED_TEXT_BUDGET_CHARS = 16_000_000; // ~ text + wrapped lines, UTF-16
+// text -> (width:paddingX:paddingY -> lines). Keyed on the text string itself,
+// not a concatenation: V8 caches a string's hash, so the lookup stays O(1) for
+// the same string instance frame after frame.
+const sharedTextCache = new Map<string, { byLayout: Map<string, string[]>; cost: number }>();
+let sharedTextChars = 0;
+function addSharedTextCache(Cls: any): boolean {
+  if (!Cls?.prototype?.render || Cls.prototype.__rcSharedCached) return false;
+  const innerRender = Cls.prototype.render;
+  Cls.prototype.__rcSharedCached = true;
+  Cls.prototype.render = function (this: any, width: number) {
+    const text = this.text;
+    if (typeof text !== "string" || text.length < SHARED_TEXT_MIN_CHARS || this.customBgFn) {
+      return innerRender.call(this, width);
+    }
+    const layout = `${width}:${this.paddingX}:${this.paddingY}`;
+    let entry = sharedTextCache.get(text);
+    const hit = entry?.byLayout.get(layout);
+    if (entry) {
+      sharedTextCache.delete(text); // refresh recency
+      sharedTextCache.set(text, entry);
+    }
+    if (hit) return hit;
+    const lines = innerRender.call(this, width);
+    const cost = text.length * 2; // the text plus its wrapped lines, roughly
+    if (cost > SHARED_TEXT_BUDGET_CHARS) return lines;
+    if (!entry) {
+      while (sharedTextChars + cost > SHARED_TEXT_BUDGET_CHARS && sharedTextCache.size) {
+        const [k, v] = sharedTextCache.entries().next().value!;
+        sharedTextCache.delete(k);
+        sharedTextChars -= v.cost;
+      }
+      entry = { byLayout: new Map(), cost: 0 };
+      sharedTextCache.set(text, entry);
+    }
+    if (!entry.byLayout.has(layout) && entry.byLayout.size >= WIDTH_CACHE_MAX) {
+      entry.byLayout.delete(entry.byLayout.keys().next().value!);
+    } else {
+      entry.cost += cost;
+      sharedTextChars += cost;
+    }
+    entry.byLayout.set(layout, lines);
+    return lines;
+  };
+  return true;
+}
+
+// Box (the background panel around every tool block) memoizes its padded,
+// background-filled lines in ONE slot keyed on width, so alternating desktop and
+// phone widths re-runs applyBg — a visibleWidth scan per line — over every tool
+// block in the session, every frame. Give it one slot per width: swap the
+// matching slot into `cache` before render and file it back after. Box's own
+// matchCache still validates the slot against the freshly rendered child lines
+// and bg sample, so a stale slot can only miss, never serve wrong output.
+function addBoxWidthCache(Cls: any): boolean {
+  if (!Cls?.prototype?.render || Cls.prototype.__rcWidthCached) return false;
+  const origRender = Cls.prototype.render;
+  const origInvalidateCache = Cls.prototype.invalidateCache;
+  if (typeof origRender !== "function" || typeof origInvalidateCache !== "function") return false;
+  Cls.prototype.__rcWidthCached = true;
+  Cls.prototype.invalidateCache = function (this: any, ...args: any[]) {
+    this.__rcSlots?.clear();
+    return origInvalidateCache.apply(this, args);
+  };
+  Cls.prototype.render = function (this: any, width: number) {
+    const slots: Map<number, any> = (this.__rcSlots ??= new Map());
+    this.cache = slots.get(width);
+    const lines = origRender.call(this, width);
+    if (this.cache) {
+      slots.delete(width);
+      if (slots.size >= WIDTH_CACHE_MAX) slots.delete(slots.keys().next().value!);
+      slots.set(width, this.cache);
+    }
+    return lines;
+  };
+  return true;
+}
+
 if (process.env.PI_REMOTE_WIDTH_CACHE === "1") {
   try {
-    const patched = [addWidthCache(Markdown), addWidthCache(TuiText)].filter(Boolean).length;
+    const patched = [addWidthCache(Markdown), addWidthCache(TuiText), addSharedTextCache(TuiText), addBoxWidthCache(TuiBox), addImageWidthCache(TuiImage)].filter(Boolean).length;
     console.log(`[pocket-pi] PI_REMOTE_WIDTH_CACHE=1: width-keyed render cache active on ${patched} pi-tui component(s).`);
   } catch (e: any) {
     console.warn(`[pocket-pi] PI_REMOTE_WIDTH_CACHE=1 requested but patching failed: ${e?.message ?? e}`);
@@ -277,6 +403,12 @@ interface AgentSession {
   // pi session file id; changes when the session is replaced (/new, /resume),
   // so the phone can tell "fresh session" from "reconnected to the same one".
   sessionId?: string;
+  // Absolute session file path; peers report theirs in peer_hello so the host
+  // can spot two pis holding the same file (see duplicate-session takeover).
+  sessionPath?: string;
+  // Set once a duplicate-session takeover is in flight for this peer, so
+  // repeated conflict sweeps don't double-fire the shutdown/reload sequence.
+  takeoverPending?: boolean;
 }
 
 // ── State ───────────────────────────────────────────────────────────────
@@ -308,6 +440,12 @@ interface RCTransport {
   peerPids: Map<string, number>;
   agents: Map<string, AgentSession>;
   currentPi: ExtensionAPI | null;
+  // Current session identity (id + file path), refreshed on every
+  // session_start. Lives here rather than in module state because the WS
+  // handlers registered by an older module instance keep running after a
+  // session replacement — their module-level `selfSm` is the OLD session.
+  currentSessionId: string | null;
+  currentSessionFile: string | null;
 }
 const RC: RCTransport = ((globalThis as any).__piRemoteTransport ??= {
   wss: null,
@@ -318,6 +456,8 @@ const RC: RCTransport = ((globalThis as any).__piRemoteTransport ??= {
   peerPids: new Map<string, number>(),
   agents: new Map<string, AgentSession>(),
   currentPi: null,
+  currentSessionId: null,
+  currentSessionFile: null,
 });
 // Module-level aliases into the persistent collections (only ever mutated, never
 // reassigned — so these references stay valid and shared across reloads).
@@ -709,7 +849,126 @@ function diffRows(oldLines: string[], newLines: string[]): Array<{ i: number; t:
 // second full render at a different width); only the pump and the immediate
 // on-subscribe snapshot invoke it. Uses runtime-reachable private members
 // (render/compositeOverlays/extractCursorPosition/applyLineResets/overlayStack).
-function renderMirrorNow(): boolean {
+// ── Cooked-line cache ────────────────────────────────────────────────────
+// The costly part of a phone-width frame is not the component renders (the
+// width cache above makes those mostly O(1) array returns) but the O(session)
+// per-line post-passes that ran over the WHOLE buffer every frame:
+// Container.render's concat, applyLineResets (normalize + reset suffix — one
+// fresh string per line per frame), and substituteInlineImages. Memoize the
+// post-processed ("cooked") lines PER CHILD, keyed on the identity of the
+// array its render() returned: a cached component hands back the same array
+// instance every frame, so unchanged children skip the cook entirely and the
+// per-frame cost becomes O(what changed) — typically the streaming tail and
+// the editor. Bonus: reused cooked strings make diffRows' === checks pointer
+// comparisons instead of char compares.
+// Versioned on the inline-image store so a new show_image_to_phone escape
+// re-substitutes; WeakMap keyed on the child so replaced sessions just GC.
+type CookedEntry = { src: string[]; cooked: string[]; width: number; imgVer: number; lastCostMs: number };
+// Echo frames (below) re-render only children whose last render cost at most
+// this many ms; anything slower is served from its cooked cache unchanged.
+const ECHO_SKIP_MS = 5;
+const cookedLineCache = new WeakMap<object, CookedEntry>();
+
+function inlineImageVer(): number {
+  return ((globalThis as any).__piRemoteInlineImagesVer ??= 0);
+}
+function bumpInlineImageVer(): void {
+  (globalThis as any).__piRemoteInlineImagesVer = inlineImageVer() + 1;
+}
+
+// Walk the TUI's component tree, descending ONLY through vanilla Containers
+// (render === Container.prototype.render, i.e. pure child concat — Box and
+// friends override render and are treated as leaves). Returns the full cooked
+// buffer, or null when the tree isn't walkable (unknown shapes, a pi upgrade
+// that gives TUI its own render) — callers then use the legacy whole-buffer
+// path, so this can only ever be a fast path, never a wrong one.
+// A failed tree walk is expensive to discover (children rendered, then the
+// legacy path renders them all again), so after one failure stay on the legacy
+// path for a while instead of double-rendering every frame.
+let cookFailedAt = 0;
+const COOK_RETRY_MS = 30_000;
+
+function renderCookedLines(tui: any, width: number, echoOnly = false): string[] | null {
+  if (Date.now() - cookFailedAt < COOK_RETRY_MS) return null;
+  const containerRender = (Container as any)?.prototype?.render;
+  if (typeof containerRender !== "function" || typeof tui?.applyLineResets !== "function") { cookDbg("no-container-render"); return null; }
+  // mirrorTui is InteractiveMode's Proxy facade (createInteractiveTuiReference):
+  // property reads forward to the live TUI, but EVERY method access returns a
+  // fresh wrapper function, so tui.render is never identity-equal to anything.
+  // The proxy forwards getPrototypeOf, so resolve the prototype that actually
+  // owns render and compare THAT: only a TUI whose render is the vanilla
+  // Container concat (TuiMainScreen inherits it) is safe to walk ourselves;
+  // TuiAltScreen (own render: viewport slicing) correctly falls back.
+  let renderOwner: any = null;
+  try {
+    for (let proto = Object.getPrototypeOf(tui); proto; proto = Object.getPrototypeOf(proto)) {
+      if (Object.prototype.hasOwnProperty.call(proto, "render")) { renderOwner = proto; break; }
+    }
+  } catch { /* exotic proxy — fall back */ }
+  if (renderOwner?.render !== containerRender) { cookDbg("tui-render-override"); return null; }
+  const out: string[] = [];
+  const imgVer = inlineImageVer();
+  let hits = 0, misses = 0, cookMs = 0, renderMs = 0;
+  const slow: Array<[string, number, number]> = [];
+  const walk = (container: any): boolean => {
+    const children = container?.children;
+    if (!Array.isArray(children)) return false;
+    for (const child of children) {
+      if (!child || typeof child.render !== "function") { cookDbg("bad-child"); return false; }
+      if (child.render === containerRender) {
+        if (!walk(child)) return false;
+        continue;
+      }
+      // Echo frame: serve a known-expensive child from its cooked cache
+      // without re-rendering it. It may be up to one pump period stale —
+      // exactly as stale as a deferred frame would be — and the next full
+      // pump frame diffs any change in. The editor (the thing a keystroke
+      // changes) renders in well under ECHO_SKIP_MS, so it always re-renders.
+      const cachedE = cookedLineCache.get(child);
+      if (echoOnly && cachedE && cachedE.width === width && cachedE.imgVer === imgVer && cachedE.lastCostMs > ECHO_SKIP_MS) {
+        hits++;
+        for (const l of cachedE.cooked) out.push(l);
+        continue;
+      }
+      let src: string[];
+      const t0 = Date.now();
+      try {
+        src = child.render(width);
+      } catch {
+        cookDbg("child-render-threw"); return false;
+      }
+      const tr = Date.now() - t0;
+      renderMs += tr;
+      if (!Array.isArray(src)) { cookDbg("non-array-render"); return false; }
+      let e = cookedLineCache.get(child);
+      if (!e || e.src !== src || e.width !== width || e.imgVer !== imgVer) {
+        misses++;
+        const t1 = Date.now();
+        e = { src, cooked: substituteInlineImages(tui.applyLineResets(src.slice())), width, imgVer, lastCostMs: tr };
+        cookMs += Date.now() - t1;
+        cookedLineCache.set(child, e);
+      } else hits++;
+      e.lastCostMs = tr;
+      if (tr > 5) slow.push([child?.constructor?.name ?? "?", tr, src.length]);
+      for (const l of e.cooked) out.push(l);
+    }
+    return true;
+  };
+  if (!walk(tui)) { cookFailedAt = Date.now(); return null; }
+  if (MIRROR_DEBUG) {
+    slow.sort((a, b) => b[1] - a[1]);
+    console.log(`  [cook] hits=${hits} misses=${misses} childRender=${renderMs}ms cook=${cookMs}ms slow=${slow.slice(0, 3).map(([n, ms, l]) => `${n}:${ms}ms/${l}L`).join(",")}`);
+  }
+  return out;
+}
+let cookDbgLast = "";
+function cookDbg(why: string): void {
+  if (!MIRROR_DEBUG || cookDbgLast === why) return;
+  cookDbgLast = why;
+  console.log(`  [cook] fallback: ${why}`);
+}
+
+function renderMirrorNow(echoOnly = false): boolean {
   const tui = mirrorTui;
   if (!tui) return false;
   const renderT0 = Date.now();
@@ -737,18 +996,30 @@ function renderMirrorNow(): boolean {
     }
     let lines: string[];
     try {
-      lines = tui.render(width);
-      if (tui.overlayStack?.length > 0) lines = tui.compositeOverlays(lines, width, height);
+      // Fast path: per-child cooked-line cache (see renderCookedLines). An open
+      // overlay needs real compositing geometry, so it takes the legacy path.
+      const cooked = tui.overlayStack?.length > 0 ? null : renderCookedLines(tui, width, echoOnly);
+      if (cooked) {
+        lines = cooked;
+      } else if (echoOnly) {
+        return false; // echo frames must be cheap — no legacy fallback
+      } else {
+        lines = tui.render(width);
+        if (tui.overlayStack?.length > 0) lines = tui.compositeOverlays(lines, width, height);
+        lines = tui.applyLineResets(lines);
+        // Swap any "[Image: ...]" text placeholder for the real image escape so
+        // the phone shows show_image_to_phone images inline (the host can't).
+        lines = substituteInlineImages(lines);
+      }
     } finally {
       if (saved !== undefined) {
         try { setCapabilities(saved); } catch { /* ignore */ }
       }
     }
+    // After the cook: the marker survives normalizeTerminalOutput (APC passes
+    // through extractAnsiCode whole), and stripping it here mutates only our
+    // concat array, never a cached cooked array.
     const cursor = tui.extractCursorPosition(lines, height);
-    lines = tui.applyLineResets(lines);
-    // Swap any "[Image: ...]" text placeholder for the real image escape so the
-    // phone shows show_image_to_phone images inline (the host terminal can't).
-    lines = substituteInlineImages(lines);
     mirrorSeq++;
     lastMirrorFrame = { lines, cursor, width, height };
     lastMirrorRenderMs = Date.now() - renderT0;
@@ -762,9 +1033,7 @@ function renderMirrorNow(): boolean {
 // The pump: at most one phone-width render per MIRROR_FRAME_MS, and only when
 // something changed and someone is watching. This is what keeps desktop
 // scrolling smooth — doRender just flags dirty and returns.
-function ensureMirrorPump(): void {
-  if (mirrorPump) return;
-  mirrorPump = setInterval(() => {
+function mirrorPumpTick(): void {
     if (!mirrorDirty || !selfHasMirrorAudience()) return;
     const now = Date.now();
     // The scroll-pause and desktop-render defer below exist to protect a HUMAN at
@@ -815,7 +1084,11 @@ function ensureMirrorPump(): void {
         && now - lastMirrorSentAt < lastMirrorRenderMs * 2) return;
     mirrorDirty = false;
     if (renderMirrorNow()) { sendMirrorFrame(); lastMirrorSentAt = now; }
-  }, MIRROR_FRAME_MS);
+}
+
+function ensureMirrorPump(): void {
+  if (mirrorPump) return;
+  mirrorPump = setInterval(mirrorPumpTick, MIRROR_FRAME_MS);
   mirrorPump.unref?.();
 }
 
@@ -830,11 +1103,23 @@ const MIRROR_TUI_MEMBERS = [
   "compositeOverlays",    // fold open overlays into those lines
   "extractCursorPosition",
   "applyLineResets",
-  "handleInput",          // keys and taps back in
 ] as const;
 
+// Keys and taps back in. pi renamed this method in 0.84.0 (handleInput ->
+// handleTerminalInput) when TuiBase was split into TuiMainScreen/TuiAltScreen,
+// which silently disabled the whole mirror: phones connected and showed
+// nothing. Accept either name so one extension works across the rename.
+const MIRROR_TUI_INPUT_METHODS = ["handleTerminalInput", "handleInput"] as const;
+
+/** Name of the TUI's raw-input entry point on this pi build, or null. */
+function tuiInputMethod(tui: any): string | null {
+  return MIRROR_TUI_INPUT_METHODS.find((m) => typeof tui?.[m] === "function") ?? null;
+}
+
 function missingTuiMembers(tui: any): string[] {
-  return MIRROR_TUI_MEMBERS.filter((m) => typeof tui?.[m] !== "function");
+  const missing: string[] = MIRROR_TUI_MEMBERS.filter((m) => typeof tui?.[m] !== "function");
+  if (!tuiInputMethod(tui)) missing.push(MIRROR_TUI_INPUT_METHODS.join("/"));
+  return missing;
 }
 
 // Capture composed frames by wrapping the TUI's private doRender
@@ -862,8 +1147,9 @@ function attachMirror(tui: any): void {
   // Presence detection: any input that reaches the TUI *not* via
   // injectMirrorInput came from the local terminal — a human is at the desk.
   // The pump uses this to decide whether the desktop still needs protecting.
-  const origHandleInput = tui.handleInput.bind(tui);
-  tui.handleInput = (data: string) => {
+  const inputMethod = tuiInputMethod(tui)!; // non-null: missingTuiMembers() gated above
+  const origHandleInput = tui[inputMethod].bind(tui);
+  tui[inputMethod] = (data: string) => {
     if (!injectingInput) lastLocalInputAt = Date.now();
     return origHandleInput(data);
   };
@@ -926,12 +1212,24 @@ function splitInputEvents(data: string): string[] {
   return events;
 }
 
+/** Speculative echo frame: cheap-children-only render, sent through the normal
+ *  frame path (diff/backpressure/cadence all apply). False when unavailable
+ *  (overlay open, unwalkable tree, no audience) — caller falls back. */
+function echoFastFrame(): boolean {
+  if (!selfHasMirrorAudience()) return false;
+  if ((mirrorTui as any)?.overlayStack?.length > 0) return false;
+  if (!renderMirrorNow(true)) return false;
+  sendMirrorFrame();
+  return true;
+}
+
 // Inject keys/taps through the TUI's private input path (runtime-reachable).
 function injectMirrorInput(data: string): void {
   lastMirrorInputAt = Date.now(); // phone is actively driving; pump skips the defer
   injectingInput = true; // phone input must not read as "human at the desk"
   try {
-    for (const ev of splitInputEvents(data)) mirrorTui?.handleInput?.(ev);
+    const m = mirrorTui ? tuiInputMethod(mirrorTui) : null;
+    if (m) for (const ev of splitInputEvents(data)) mirrorTui[m](ev);
   } catch { /* never crash on remote input */
   } finally {
     injectingInput = false;
@@ -942,6 +1240,17 @@ function injectMirrorInput(data: string): void {
   // though the desktop updates. Drive a refresh off the input itself; the delayed
   // follow-up catches redraws that land asynchronously after handleInput.
   requestMirrorFrame();
+  // Echo fast-lane: the keystroke is already applied, so don't sit out the pump
+  // tick before rendering its echo. Preferred lane: a speculative echo frame —
+  // re-render only the cheap children (per-child cost is tracked; the editor is
+  // always cheap) and serve expensive ones from their cooked cache, so echo
+  // latency is independent of what else is on screen. The frame leaves
+  // mirrorDirty set, so the pump still delivers a full-fresh frame right after.
+  try {
+    if (!echoFastFrame() && lastMirrorRenderMs <= MIRROR_CHEAP_RENDER_MS) {
+      mirrorPumpTick(); // no echo lane available — old behavior when cheap
+    }
+  } catch { /* echo fast-lane must never break input */ }
   setTimeout(requestMirrorFrame, MIRROR_FRAME_MS);
 }
 
@@ -1198,6 +1507,73 @@ function hostBcastSessionList(only?: WebSocket): void {
     if (only.readyState === 1) only.send(text);
   } else {
     hostBcastClients(text);
+  }
+}
+
+// ── Duplicate-session takeover ──────────────────────────────────────────
+// Two pi processes on one session file silently fork it: each appends to its
+// own in-memory copy and the desktop shows a frozen snapshot while the peer
+// keeps streaming to the phone. That's exactly what happens when the desktop
+// /resume picks a session that is already running as a phone-spawned peer.
+// Resolution: THE DESKTOP WINS. The peer is asked to /quit (pi flushes the
+// session file on the way out); once its socket closes, the desktop re-opens
+// the file so the peer's entries appear, and the phone follows along on the
+// host tab. spawn_peer refuses to create such a duplicate in the first place.
+function takeOverDuplicatePeer(peerId: string): void {
+  const agent = agents.get(peerId);
+  const ws = peerConns.get(peerId);
+  if (!agent || agent.takeoverPending || !ws || ws.readyState !== 1) return;
+  agent.takeoverPending = true;
+  const targetId = RC.currentSessionId;
+  const targetFile = RC.currentSessionFile;
+  console.log(
+    `[pocket-pi] "${agent.name}"${agent.pid ? ` (pid ${agent.pid})` : ""} is running this same session — ` +
+    `taking it over here; the peer will close and this pi will reload the session.`,
+  );
+  // A peer on an older pocket-pi build ignores route_shutdown and would leave
+  // the socket open forever — escalate to SIGTERM (peers are always local
+  // processes), which pi shuts down from cleanly.
+  const killTimer = setTimeout(() => {
+    if (ws.readyState === 1 && agent.pid) {
+      try { process.kill(agent.pid, "SIGTERM"); } catch { /* already gone */ }
+    }
+  }, 5000);
+  killTimer.unref?.();
+  ws.once("close", () => {
+    clearTimeout(killTimer);
+    // Give the exiting peer a beat to finish flushing the session file, then
+    // re-open it so the entries it wrote after our snapshot show up. Skipped
+    // if the user has meanwhile switched to a different session.
+    setTimeout(() => {
+      const p = RC.currentPi;
+      if (!p || !targetFile) return;
+      void safeCtx(p, "session takeover", async (ctx: any) => {
+        if (RC.currentSessionId !== targetId) return;
+        await ctx.switchSession(targetFile);
+      });
+    }, 750);
+  });
+  try {
+    ws.send(JSON.stringify({ type: "route_shutdown", reason: "duplicate-session" }));
+  } catch { /* close/SIGTERM path covers it */ }
+  hostBcastClients(JSON.stringify({
+    type: "extension_ui_request",
+    method: "notify",
+    id: `notify_takeover_${Date.now()}`,
+    message: `The desktop pi opened the session "${agent.name}" was running — it moved to the host tab.`,
+    notifyType: "info",
+  }));
+}
+
+// Sweep for peers holding the desktop's current session. Called when this pi
+// adopts/loads a session (desktop /resume of a running one) and when a peer
+// announces itself (a duplicate connecting while the desktop has it open).
+function resolveDuplicateSessions(): void {
+  if (!RC.wss || !RC.currentSessionId) return; // only meaningful as a live host
+  for (const [peerId, agent] of agents) {
+    if (agent.kind === "peer" && agent.sessionId === RC.currentSessionId) {
+      takeOverDuplicatePeer(peerId);
+    }
   }
 }
 
@@ -1556,14 +1932,23 @@ function sendHistory(ws: WebSocket): void {
   }));
 }
 
+// Jobs waiting for a command context on stock pi (no withCommandContext).
+// Lives on globalThis: the /remote-ctx trampoline that drains this queue is
+// registered by the CURRENT module instance, while the code queueing a job may
+// be a closure from an older one (the WS server outlives session replacements).
+function ctxJobs(): Array<{ label: string; fn: (ctx: any) => Promise<void> | void }> {
+  return ((globalThis as any).__piRemoteCtxJobs ??= []);
+}
+
 /**
- * Catch stale-extension-runtime exceptions that would crash pi.
- * Sends a notify banner and returns false on error.
+ * Run `fn` with a pi command context (switchSession, modelRegistry, …).
+ * Catches stale-extension-runtime exceptions that would crash pi.
  *
- * If this pi build lacks `pi.withCommandContext`, the callers that need it
- * (the /model and /resume pickers) can't run, so say so out loud rather than
- * failing into a console warning nobody reads. Everything else the app drives
- * goes through submitInputLine() instead.
+ * Forked pi builds expose `pi.withCommandContext` and run `fn` directly. Stock
+ * pi has no such API, so we queue the job and type the hidden /remote-ctx
+ * command into the editor — pi's own command dispatch then hands the
+ * trampoline's handler a real command context (see the factory). In that path
+ * `true` means scheduled, not completed; errors surface via console.
  */
 async function safeCtx(
   pi: ExtensionAPI,
@@ -1571,12 +1956,15 @@ async function safeCtx(
   fn: (ctx: any) => Promise<void> | void,
 ): Promise<boolean> {
   if (typeof (pi as any).withCommandContext !== "function") {
-    console.warn(`safeCtx[${label}]: this pi build has no withCommandContext`);
+    ctxJobs().push({ label, fn });
+    if (submitInputLine("/remote-ctx")) return true;
+    ctxJobs().pop();
+    console.warn(`safeCtx[${label}]: no interactive editor to run ${label} through`);
     hostBcastClients(JSON.stringify({
       type: "extension_ui_request",
       method: "notify",
       id: `notify_unsupported_${Date.now()}`,
-      message: `${label} isn't available on this pi build — type ${label} in the terminal, or on the phone's mirror.`,
+      message: `${label} isn't available here — type ${label} in the pi terminal instead.`,
       notifyType: "warning",
     }));
     return false;
@@ -1777,24 +2165,85 @@ function osc1337ImageLine(img: { data: string; mimeType: string }): string | und
 // a show_image_to_phone tool result renders only as pi-tui's "[Image: <mime>]
 // WxH" TEXT fallback — even in the phone-width mirror render, since forcing caps
 // at render time is too late. So instead we stash the real image escape (keyed by
-// pixel dimensions, which appear verbatim in that fallback text) and swap the
-// placeholder line for the escape in the mirror frame only. The host's own
-// terminal still shows the text fallback. Lives on globalThis so it survives
-// extension reloads (/new, /resume).
+// pixel dimensions + MIME type, which appear verbatim in that fallback text) and
+// swap the placeholder line for the escape in the mirror frame only. The host's
+// own terminal still shows the text fallback. Lives on globalThis so it survives
+// extension reloads (/new, /resume). Supports PNG, JPEG, GIF, and WebP.
 function inlineImageStore(): Map<string, string> {
   return ((globalThis as any).__piRemoteInlineImages ??= new Map<string, string>());
 }
 
-// "WxH" from a PNG's IHDR — the dims pi-tui prints in the [Image: ...] fallback.
-// PNG signature is 8 bytes; IHDR width is at byte 16, height at 20 (big-endian).
-function pngDimsKey(buf: Buffer): string | undefined {
+// Extract "WxH" dimensions from image buffers (PNG, JPEG, GIF, WebP).
+// pi-tui's imageFallback prints these dims in the [Image: ...] placeholder,
+// so we can match them and swap in the real OSC 1337 escape.
+function imageDimsKey(buf: Buffer, mimeType: string): string | undefined {
+  switch (mimeType) {
+    case "image/png": return pngDims(buf);
+    case "image/jpeg": return jpegDims(buf);
+    case "image/gif": return gifDims(buf);
+    case "image/webp": return webpDims(buf);
+    default: return undefined;
+  }
+}
+
+// PNG: 8-byte sig + IHDR chunk. Width at byte 16, height at 20 (big-endian).
+function pngDims(buf: Buffer): string | undefined {
   if (buf.length < 24 || buf.readUInt32BE(0) !== 0x89504e47) return undefined;
   return `${buf.readUInt32BE(16)}x${buf.readUInt32BE(20)}`;
+}
+
+// JPEG: scan SOF markers (0xffc0–0xffc2) for dimensions.
+function jpegDims(buf: Buffer): string | undefined {
+  if (buf.length < 2 || buf[0] !== 0xff || buf[1] !== 0xd8) return undefined;
+  let off = 2;
+  while (off < buf.length - 9) {
+    if (buf[off] !== 0xff) { off++; continue; }
+    const marker = buf[off + 1];
+    if (marker >= 0xc0 && marker <= 0xc2 && !(marker & 0x03)) {
+      return `${buf.readUInt16BE(off + 7)}x${buf.readUInt16BE(off + 5)}`;
+    }
+    if (off + 3 >= buf.length) return undefined;
+    const len = buf.readUInt16BE(off + 2);
+    if (len < 2) return undefined;
+    off += 2 + len;
+  }
+  return undefined;
+}
+
+// GIF: 6-byte sig (GIF87a/GIF89a), width at 6, height at 8 (little-endian).
+function gifDims(buf: Buffer): string | undefined {
+  if (buf.length < 10) return undefined;
+  const sig = buf.slice(0, 6).toString("ascii");
+  if (sig !== "GIF87a" && sig !== "GIF89a") return undefined;
+  return `${buf.readUInt16LE(6)}x${buf.readUInt16LE(8)}`;
+}
+
+// WebP: RIFF header + VP8/VP8L/VP8X chunk for dimensions.
+function webpDims(buf: Buffer): string | undefined {
+  if (buf.length < 30) return undefined;
+  if (buf.slice(0, 4).toString("ascii") !== "RIFF" ||
+      buf.slice(8, 12).toString("ascii") !== "WEBP") return undefined;
+  const chunk = buf.slice(12, 16).toString("ascii");
+  if (chunk === "VP8 ") {
+    return `${buf.readUInt16LE(26) & 0x3fff}x${buf.readUInt16LE(28) & 0x3fff}`;
+  }
+  if (chunk === "VP8L" && buf.length >= 25) {
+    const bits = buf.readUInt32LE(21);
+    return `${(bits & 0x3fff) + 1}x${((bits >> 14) & 0x3fff) + 1}`;
+  }
+  if (chunk === "VP8X") {
+    const w = (buf[24] | (buf[25] << 8) | (buf[26] << 16)) + 1;
+    const h = (buf[27] | (buf[28] << 8) | (buf[29] << 16)) + 1;
+    return `${w}x${h}`;
+  }
+  return undefined;
 }
 
 // pi-tui's imageFallback can bracket the mime ("[Image: [image/png] 2083x1475]"),
 // so we just locate the WxH dimensions inside an [Image: ...] placeholder.
 const IMAGE_FALLBACK_RE = /\[Image:[^\]]*\]?\s*(\d+)x(\d+)/;
+// Also capture the MIME type from the placeholder for fallback lookups.
+const IMAGE_FALLBACK_MIME_RE = /\[Image:\s*\[?image\/(png|jpeg|gif|webp)\]?/;
 
 // Swap any "[Image: ...] WxH" placeholder line for the stashed real image escape
 // (the phone renders OSC 1337 inline). Only rewrites lines we have an image for;
@@ -1804,9 +2253,20 @@ function substituteInlineImages(lines: string[]): string[] {
   if (store.size === 0) return lines;
   return lines.map((line) => {
     if (!line.includes("[Image:")) return line;
+    // Try dimension-based lookup first (exact match).
     const m = IMAGE_FALLBACK_RE.exec(line);
-    const esc = m && store.get(`${m[1]}x${m[2]}`);
-    return esc || line;
+    if (m) {
+      const esc = store.get(`${m[1]}x${m[2]}`);
+      if (esc) return esc;
+    }
+    // Fallback: MIME-type-based lookup (for images where dims don't match
+    // — e.g. the host terminal rendered a different width due to wrapping).
+    const mimeM = IMAGE_FALLBACK_MIME_RE.exec(line);
+    if (mimeM) {
+      const esc = store.get(`mime:image/${mimeM[1]}`);
+      if (esc) return esc;
+    }
+    return line;
   });
 }
 
@@ -2024,6 +2484,11 @@ function startPeer(pi: ExtensionAPI): void {
       agentId: SELF_AGENT_ID,
       name: SELF_AGENT_NAME,
       pid: process.pid,
+      // Session identity so the host can detect two pis on one session file
+      // (duplicate-session takeover). A session replacement re-imports this
+      // module and reconnects, so a fresh hello always carries the current id.
+      sessionId: (() => { try { return selfSm?.getSessionId?.(); } catch { return undefined; } })(),
+      sessionPath: (() => { try { return selfSm?.getSessionFile?.(); } catch { return undefined; } })(),
     }));
     // Show the joined peer name as a footer chip — never inject it into the chat.
     refreshRemoteStatus();
@@ -2085,6 +2550,9 @@ function start(pi: ExtensionAPI): void {
     upsertSelfAgent();
     refreshRemoteStatus();
     hostBcastSessionList();
+    // Desktop /resume of a session that's live on a peer lands here (the
+    // replacement re-imported this module): take the session over.
+    resolveDuplicateSessions();
     return;
   }
   if (mode === "peer" && peerSock) {
@@ -2391,6 +2859,8 @@ function handleHostCmd(cmd: Record<string, unknown>, pi: ExtensionAPI, ws: WebSo
         messageCount: 0,
         turnIndex: 0,
         pid: peerPid ?? undefined,
+        sessionId: typeof cmd.sessionId === "string" ? cmd.sessionId : undefined,
+        sessionPath: typeof cmd.sessionPath === "string" ? cmd.sessionPath : undefined,
       });
       // Peers never render chat history — cancel the deferred replay a plain
       // client would get. Rendering a long session's scrollback is seconds of
@@ -2403,6 +2873,9 @@ function handleHostCmd(cmd: Record<string, unknown>, pi: ExtensionAPI, ws: WebSo
       ws.send(JSON.stringify({ type: "peer_ack", hostAgentId: SELF_AGENT_ID, clients: clientConns.size, relayDiff: true }));
       refreshRemoteStatus();
       hostBcastSessionList();
+      // Backstop for duplicates the spawn guard couldn't see (raced spawns, a
+      // second pi started by hand on the desktop's current session file).
+      resolveDuplicateSessions();
       break;
     }
     case "peer_event": {
@@ -2561,6 +3034,34 @@ function handleHostCmd(cmd: Record<string, unknown>, pi: ExtensionAPI, ws: WebSo
     case "spawn_peer": {
       const sessionPath = typeof cmd.sessionPath === "string" ? cmd.sessionPath : "";
       const cwd = typeof cmd.cwd === "string" && cmd.cwd ? cmd.cwd : "";
+      // A session that's already live in some pi must not be opened twice —
+      // two processes on one file fork it (each appends to its own snapshot).
+      // Point the phone at the existing tab instead of spawning a duplicate.
+      if (sessionPath) {
+        const requested = path.resolve(sessionPath);
+        const selfFile = RC.currentSessionFile ? path.resolve(RC.currentSessionFile) : "";
+        let liveOn: string | undefined;
+        if (selfFile && requested === selfFile) {
+          liveOn = "the desktop pi — it's the host tab";
+        } else {
+          for (const a of agents.values()) {
+            if (a.kind === "peer" && a.sessionPath && path.resolve(a.sessionPath) === requested) {
+              liveOn = `"${a.name}" — switch to that tab`;
+              break;
+            }
+          }
+        }
+        if (liveOn) {
+          hostBcastClients(JSON.stringify({
+            type: "extension_ui_request",
+            method: "notify",
+            id: `notify_peer_dup_${Date.now()}`,
+            message: `That session is already open on ${liveOn}.`,
+            notifyType: "info",
+          }));
+          break;
+        }
+      }
       // setsid+script provides a fake PTY; detached process survives parent pi exit.
       const logPath = `/tmp/pi-peer-${randomUUID().slice(0, 6)}.log`;
       // Shell-escape the sessionPath and cwd for script -c command string.
@@ -2764,6 +3265,18 @@ function handlePeerInbound(msg: Record<string, unknown>, pi: ExtensionAPI): void
       if (peerMirrorOn) sendMirrorFrame();
       break;
     }
+    case "route_shutdown": {
+      // The host pi has this same session open (e.g. the desktop resumed a
+      // session this phone-spawned peer was running). The desktop wins: quit
+      // cleanly so the session file is flushed for the host to reload.
+      console.log("[pocket-pi] this session is now open in the host pi — closing this duplicate copy.");
+      if (!submitInputLine("/quit")) {
+        // No interactive editor to type /quit into — exit directly; pi has
+        // already persisted every completed entry.
+        setTimeout(() => process.exit(0), 100);
+      }
+      break;
+    }
     // any other host->peer messages: ignored (no state to update)
   }
 }
@@ -2773,12 +3286,9 @@ function handlePeerInbound(msg: Record<string, unknown>, pi: ExtensionAPI): void
 export default function (pi: ExtensionAPI) {
 
   // Capture the API so module-level render helpers can reach the renderer
-  // registry. Log once if this pi build doesn't expose it (presentation
-  // mirroring then degrades to plain text — see the rendered-presentation bridge).
+  // registry when this pi build exposes it (otherwise they degrade to plain
+  // text — see the rendered-presentation bridge).
   piApi = pi;
-  if (typeof (pi as any).getMessageRenderer !== "function") {
-    console.log("[pocket-pi] note: pi build does not expose getMessageRenderer/getToolDefinition — extension presentation mirroring disabled (text fallback).");
-  }
 
   // ── Tools ─────────────────────────────────────────────────────────────
 
@@ -2860,13 +3370,21 @@ export default function (pi: ExtensionAPI) {
       // Return the image as tool-result content so pi records it in the
       // conversation (the vision-capable model sees it too). The host terminal is
       // image-incapable, so pi-tui only renders a "[Image: ...]" text placeholder;
-      // stash the real image escape keyed by pixel dimensions so the mirror render
-      // can swap it in and the phone shows it inline + scrolling. PNG dims come
-      // straight from the IHDR and match pi-tui's placeholder exactly; other
-      // formats fall back to the placeholder (send_file_to_phone still works).
+      // stash the real image escape keyed by pixel dimensions + MIME type so the
+      // mirror render can swap it in and the phone shows it inline + scrolling.
+      if (!data) {
+        return { content: [{ type: "text", text: `${name} is empty (0 bytes). Cannot display.` }], isError: true };
+      }
       const escLine = osc1337ImageLine({ data, mimeType });
-      const dimsKey = mimeType === "image/png" ? pngDimsKey(buf) : undefined;
-      if (escLine && dimsKey) inlineImageStore().set(dimsKey, escLine);
+      // Store by dimensions (exact match with pi-tui's placeholder) AND by MIME
+      // type (fallback when dimensions don't match due to wrapping or width mismatch).
+      if (escLine) {
+        const dimsKey = imageDimsKey(buf, mimeType);
+        if (dimsKey) inlineImageStore().set(dimsKey, escLine);
+        // MIME-type fallback key — used when dimension lookup fails.
+        inlineImageStore().set(`mime:${mimeType}`, escLine);
+        bumpInlineImageVer(); // cooked-line caches must re-run the substitution
+      }
       const phones = mode === "host" ? clientConns.size : hostClientCount;
       const note = params.caption?.trim()
         ? params.caption.trim()
@@ -2900,6 +3418,24 @@ export default function (pi: ExtensionAPI) {
       const ip = localIP();
       const url = urlWithToken(`wss://${ip}:${DEFAULT_PORT}`);
       printQrBlock(url, "Scan this QR with your phone");
+    },
+  });
+
+  // Context trampoline for stock pi, which has no pi.withCommandContext:
+  // safeCtx queues a job and types this command into the editor; pi's command
+  // dispatch hands the handler a real command context (switchSession et al).
+  // One job per invocation — a job that replaces the session invalidates its
+  // ctx, so later jobs must each get a fresh one.
+  pi.registerCommand("remote-ctx", {
+    description: "(internal) pocket-pi command-context trampoline",
+    handler: async (_args: string, ctx: any) => {
+      const job = ctxJobs().shift();
+      if (!job) return;
+      try {
+        await job.fn(ctx);
+      } catch (e: any) {
+        console.warn(`safeCtx[${job.label}] error:`, e?.message ?? e);
+      }
     },
   });
 
@@ -3292,6 +3828,16 @@ export default function (pi: ExtensionAPI) {
     // Capture the session manager so the session title (first user message /
     // /name) is right the moment the phone connects, before any agent turn.
     selfSm = ctx.sessionManager;
+    // Refresh the session identity on RC — WS handlers registered by an older
+    // module instance (the server survives session replacement) must compare
+    // against the CURRENT session, not the one they were loaded with.
+    try {
+      RC.currentSessionId = ctx.sessionManager?.getSessionId?.() ?? null;
+      RC.currentSessionFile = ctx.sessionManager?.getSessionFile?.() ?? null;
+    } catch {
+      RC.currentSessionId = null;
+      RC.currentSessionFile = null;
+    }
     // Auto-start on session load. Set PI_REMOTE_CONTROL_NO_AUTOSTART=1 to disable.
     if (process.env.PI_REMOTE_CONTROL_NO_AUTOSTART !== "1") {
       try { start(pi); } catch { /* ignore */ }
