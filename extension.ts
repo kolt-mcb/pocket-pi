@@ -56,18 +56,35 @@ import { Box as TuiBox, Container, getCapabilities, Image as TuiImage, Markdown,
 // where it sits next to the invalidation calls and is therefore correct by
 // construction. This is the stopgap: wrap the prototypes and memoize per width.
 //
-// OFF BY DEFAULT, and deliberately so. Every other reach-in this extension does
-// fails loudly — a renamed TUI member means a blank mirror, which we report. A
-// missed invalidation here fails QUIETLY AND WRONGLY: stale or garbled text, in
-// the user's own terminal, because patching the prototype changes the desktop
-// render too. Opt in and measure.
+// ON BY DEFAULT; PI_REMOTE_WIDTH_CACHE=0 disables it.
+//
+// It used to be opt-in because of the failure mode: every other reach-in here
+// fails loudly — a renamed TUI member means a blank mirror, which we report —
+// while a missed invalidation fails QUIETLY AND WRONGLY, as stale or garbled
+// text in the user's OWN terminal, because patching a prototype changes the
+// desktop render too. That risk is now retired by a differential self-test at
+// startup (widthCacheScript): the patch is kept only if it provably renders the
+// same lines as the pristine classes, and is rolled back with a loud warning if
+// not. So the default can be the fast behaviour.
 const WIDTH_CACHE_MAX = 4;    // desktop + a few distinct client widths
+// Each patch registers its undo so a failed self-test restores the pristine
+// prototypes exactly. Undos run in reverse: the wrappers nest (Text gets the
+// width cache first, then the shared cache on top of it).
+const widthCacheUndo: Array<() => void> = [];
+function undoOn(Cls: any, hooks: Array<[string, any]>): void {
+  widthCacheUndo.push(() => {
+    for (const [key, orig] of hooks) Cls.prototype[key] = orig;
+    delete Cls.prototype.__rcWidthCached;
+    delete Cls.prototype.__rcSharedCached;
+  });
+}
 function addWidthCache(Cls: any): boolean {
   if (!Cls?.prototype?.render || Cls.prototype.__rcWidthCached) return false;
   const origRender = Cls.prototype.render;
   const origInvalidate = Cls.prototype.invalidate;
   if (typeof origRender !== "function" || typeof origInvalidate !== "function") return false;
   Cls.prototype.__rcWidthCached = true;
+  undoOn(Cls, [["render", origRender], ["invalidate", origInvalidate]]);
 
   // A theme change clears the component's own cache without touching its text,
   // so the guard in render() can't see it — hook the call itself.
@@ -115,6 +132,7 @@ function addImageWidthCache(Cls: any): boolean {
   const origInvalidate = Cls.prototype.invalidate;
   if (typeof origRender !== "function" || typeof origInvalidate !== "function") return false;
   Cls.prototype.__rcWidthCached = true;
+  undoOn(Cls, [["render", origRender], ["invalidate", origInvalidate]]);
   Cls.prototype.invalidate = function (this: any, ...args: any[]) {
     this.__rcCache?.clear();
     return origInvalidate.apply(this, args);
@@ -160,6 +178,7 @@ function addSharedTextCache(Cls: any): boolean {
   if (!Cls?.prototype?.render || Cls.prototype.__rcSharedCached) return false;
   const innerRender = Cls.prototype.render;
   Cls.prototype.__rcSharedCached = true;
+  undoOn(Cls, [["render", innerRender]]);
   Cls.prototype.render = function (this: any, width: number) {
     const text = this.text;
     if (typeof text !== "string" || text.length < SHARED_TEXT_MIN_CHARS || this.customBgFn) {
@@ -186,6 +205,13 @@ function addSharedTextCache(Cls: any): boolean {
       sharedTextCache.set(text, entry);
     }
     if (!entry.byLayout.has(layout) && entry.byLayout.size >= WIDTH_CACHE_MAX) {
+      // Replace the least recently used layout. Every layout under this entry
+      // holds the same text, so each one costs the same: dropping a slot and
+      // filing this one is net zero, which is exactly why NEITHER counter moves
+      // here. Adding the new cost (or subtracting the evicted one) makes
+      // sharedTextChars drift, and the global budget then evicts entries long
+      // before it is actually full. Verified by the churn assertion in
+      // scratchpad/wc-run.sh, which caught a version of this that got written.
       entry.byLayout.delete(entry.byLayout.keys().next().value!);
     } else {
       entry.cost += cost;
@@ -210,6 +236,7 @@ function addBoxWidthCache(Cls: any): boolean {
   const origInvalidateCache = Cls.prototype.invalidateCache;
   if (typeof origRender !== "function" || typeof origInvalidateCache !== "function") return false;
   Cls.prototype.__rcWidthCached = true;
+  undoOn(Cls, [["render", origRender], ["invalidateCache", origInvalidateCache]]);
   Cls.prototype.invalidateCache = function (this: any, ...args: any[]) {
     this.__rcSlots?.clear();
     return origInvalidateCache.apply(this, args);
@@ -228,12 +255,92 @@ function addBoxWidthCache(Cls: any): boolean {
   return true;
 }
 
-if (process.env.PI_REMOTE_WIDTH_CACHE === "1") {
+function applyWidthCaches(): number {
+  return [addWidthCache(Markdown), addWidthCache(TuiText), addSharedTextCache(TuiText), addBoxWidthCache(TuiBox), addImageWidthCache(TuiImage)].filter(Boolean).length;
+}
+function undoWidthCaches(): void {
+  for (let i = widthCacheUndo.length - 1; i >= 0; i--) widthCacheUndo[i]();
+  widthCacheUndo.length = 0;
+}
+
+// The self-test script: a fixed sequence of renders over the components the
+// caches touch, returning every line it produced. Alternating widths are the
+// point (that is what the patch changes), and the text is mutated both through
+// setText() and by direct assignment, since the caches guard on different
+// signals for each. Deterministic, so the two runs must agree line for line.
+// Image is not probed — it needs a real payload and kitty caps — but its key
+// includes the capability and its own invalidate() is hooked like Text's.
+function widthCacheScript(): string[] {
+  const out: string[] = [];
+  const A = "The quick brown **fox** jumps over the lazy dog 0123456789 abcdefghijklmnop. ".repeat(10);
+  const B = "Other content, wrapped differently:\n* first bullet of the list\n* second bullet item\n";
+  // Markdown renders through a theme; an identity stub keeps styling out of the
+  // comparison without needing pi's theme object at module-load time.
+  const theme: any = new Proxy({}, { get: () => (s: string) => s });
+  const t: any = new TuiText(A, 1, 0);
+  for (const w of [40, 80, 40, 80]) out.push(`text@${w}`, ...t.render(w));
+  t.setText(B);
+  for (const w of [80, 40]) out.push(`textB@${w}`, ...t.render(w));
+  t.text = A;
+  out.push("textA2@40", ...t.render(40));
+  const m: any = new Markdown(A, 0, 0, theme);
+  for (const w of [40, 80, 40, 80]) out.push(`md@${w}`, ...m.render(w));
+  m.setText(B);
+  for (const w of [80, 40]) out.push(`mdB@${w}`, ...m.render(w));
+  const bt: any = new TuiText(A, 0, 0);
+  const box: any = new TuiBox(1, 1, () => "\x1b[40m");
+  box.addChild(bt);
+  for (const w of [40, 80, 40]) out.push(`box@${w}`, ...box.render(w));
+  bt.setText(B);
+  for (const w of [40, 80]) out.push(`boxB@${w}`, ...box.render(w));
+  // Long, background-less text — the only input that reaches the SHARED cache
+  // (keyed on the text itself, skipped below SHARED_TEXT_MIN_CHARS). Of the five
+  // patches it has the largest measured win, so leaving it out of the probe
+  // would mean shipping the riskiest one unverified. Distinct widths also churn
+  // its per-layout LRU, which is what the budget accounting is tested against.
+  const L = "A long collapsed tool output line with plenty of characters to exceed the shared cache minimum. ".repeat(40);
+  const lt: any = new TuiText(L, 1, 0);
+  for (const w of [45, 100, 45]) out.push(`shared@${w}`, ...lt.render(w));
+  out.push("shared.pad@45", ...new TuiText(L, 2, 0).render(45)); // same text, other padding
+  lt.setText(`${L}\nappended`);
+  for (const w of [45, 100]) out.push(`sharedB@${w}`, ...lt.render(w));
+  return out;
+}
+
+// unset | "1" → patch, verify, keep only if verified.  "0" → off.
+// "force" → patch without verifying (escape hatch if this test ever misfires).
+const WC_OPT = (process.env.PI_REMOTE_WIDTH_CACHE ?? "").trim().toLowerCase();
+if (WC_OPT !== "0") {
+  let problem = "";
+  let verified = false;
   try {
-    const patched = [addWidthCache(Markdown), addWidthCache(TuiText), addSharedTextCache(TuiText), addBoxWidthCache(TuiBox), addImageWidthCache(TuiImage)].filter(Boolean).length;
-    console.log(`[pocket-pi] PI_REMOTE_WIDTH_CACHE=1: width-keyed render cache active on ${patched} pi-tui component(s).`);
+    // A throw in the PRE-patch run is the probe's fault, not the patch's — the
+    // pristine classes are all that ran. Don't punish users for it: skip
+    // verification instead of silently losing the speedup.
+    let before: string[] | null = null;
+    if (WC_OPT !== "force") {
+      try { before = widthCacheScript(); } catch { /* unverifiable on this pi-tui */ }
+    }
+    const patched = applyWidthCaches();
+    if (before) {
+      try {
+        const after = widthCacheScript();
+        if (after.length !== before.length || after.some((line, i) => line !== before![i])) {
+          problem = "patched output differs from unpatched output";
+        } else verified = true;
+      } catch (e: any) {
+        problem = `patched render threw: ${e?.message ?? e}`;
+      }
+    }
+    if (problem) {
+      undoWidthCaches();
+      console.warn(`[pocket-pi] width cache DISABLED (${problem}) — pi-tui internals changed shape. Renders will be slower; PI_REMOTE_WIDTH_CACHE=force applies the patch unverified.`);
+    } else {
+      console.log(`[pocket-pi] width-keyed render cache active on ${patched} pi-tui component(s)${verified ? " (verified)" : " (unverified)"}.`);
+    }
   } catch (e: any) {
-    console.warn(`[pocket-pi] PI_REMOTE_WIDTH_CACHE=1 requested but patching failed: ${e?.message ?? e}`);
+    undoWidthCaches();
+    console.warn(`[pocket-pi] width cache DISABLED (could not apply: ${e?.message ?? e})`);
   }
 }
 // The message/tool components are pi's own interactive-mode renderers — we
@@ -249,6 +356,9 @@ import {
   UserMessageComponent,
 } from "@earendil-works/pi-coding-agent";
 import type { SessionInfo } from "@earendil-works/pi-coding-agent";
+// Optional helpers that older pi releases don't export. Looked up through the
+// namespace so a missing one degrades instead of failing the whole load.
+import * as piAgent from "@earendil-works/pi-coding-agent";
 import qrcodeTerminal from "qrcode-terminal";
 
 // ── Config ──────────────────────────────────────────────────────────────
@@ -2212,6 +2322,44 @@ function osc1337ImageLine(img: { data: string; mimeType: string }): string | und
   return `\x1b]1337;File=inline=1;size=${size};mime=${img.mimeType || "image/png"};width=auto:${img.data}\x1b\\`;
 }
 
+// Phone attachment (data URI or bare base64) → pi image block, or undefined if
+// it isn't decodable base64. One bad block poisons the whole conversation: the
+// provider rejects every later request ("data: URL could not be read"), so drop
+// it here rather than let it into history. /s and the whitespace strip cover
+// encoders that wrap base64 across lines.
+function phoneImageBlock(dataUri: string): { type: "image"; data: string; mimeType: string } | undefined {
+  if (typeof dataUri !== "string") return undefined;
+  const m = dataUri.match(/^data:([^;,]+)(?:;[^,]*)?;base64,(.*)$/s);
+  const mimeType = m ? m[1] : "image/jpeg";
+  const data = (m ? m[2] : dataUri).replace(/\s+/g, "");
+  if (!data || data.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) {
+    console.warn(`[pocket-pi] dropped a phone image that isn't valid base64 (${data.length} chars)`);
+    return undefined;
+  }
+  return { type: "image", data, mimeType };
+}
+
+// Size budget for the copy of a shown image that lands in conversation history
+// (and so in every later model request). Matches what providers downscale to
+// anyway, so the model loses nothing it would have seen.
+const HISTORY_COPY_MAX_DIM = 1568;
+const HISTORY_COPY_MAX_BYTES = 384 * 1024;
+
+async function historyImageCopy(buf: Buffer, data: string, mimeType: string): Promise<{ data: string; mimeType: string }> {
+  const resize = (piAgent as any).resizeImage;
+  if (typeof resize === "function") {
+    try {
+      const r = await resize(new Uint8Array(buf), mimeType, {
+        maxWidth: HISTORY_COPY_MAX_DIM,
+        maxHeight: HISTORY_COPY_MAX_DIM,
+        maxBytes: HISTORY_COPY_MAX_BYTES,
+      });
+      if (r?.data) return { data: r.data, mimeType: r.mimeType || mimeType };
+    } catch { /* fall through to the original */ }
+  }
+  return { data, mimeType };
+}
+
 // ── Inline image bridge for the mirror ──────────────────────────────────────
 // pi-tui only builds an Image component / emits kitty when the LOCAL terminal
 // reports image support, and that decision is made when the message is built,
@@ -3033,12 +3181,10 @@ function handleHostCmd(cmd: Record<string, unknown>, pi: ExtensionAPI, ws: WebSo
           const contentArr: Array<TextMsg | ImageMsg> = [];
           if (msg) contentArr.push({ type: "text", text: msg });
           for (const dataUri of images) {
-            const m = dataUri.match(/^data:([^;]+);base64,(.*)$/);
-            const mime = m ? m[1] : "image/jpeg";
-            const data = m ? m[2] : dataUri;
-            contentArr.push({ type: "image", data, mimeType: mime });
+            const img = phoneImageBlock(dataUri);
+            if (img) contentArr.push(img);
           }
-          pi.sendUserMessage(contentArr, sendOpts);
+          if (contentArr.length) pi.sendUserMessage(contentArr, sendOpts);
         } else {
           pi.sendUserMessage(msg, sendOpts);
         }
@@ -3263,12 +3409,10 @@ function handlePeerInbound(msg: Record<string, unknown>, pi: ExtensionAPI): void
         const contentArr: Array<TextMsg | ImageMsg> = [];
         if (text) contentArr.push({ type: "text", text });
         for (const dataUri of images) {
-          const m = dataUri.match(/^data:([^;]+);base64,(.*)$/);
-          const mime = m ? m[1] : "image/jpeg";
-          const data = m ? m[2] : dataUri;
-          contentArr.push({ type: "image", data, mimeType: mime });
+          const img = phoneImageBlock(dataUri);
+          if (img) contentArr.push(img);
         }
-        pi.sendUserMessage(contentArr, peerSendOpts);
+        if (contentArr.length) pi.sendUserMessage(contentArr, peerSendOpts);
       } else {
         pi.sendUserMessage(text, peerSendOpts);
       }
@@ -3430,11 +3574,17 @@ export default function (pi: ExtensionAPI) {
       if (!data) {
         return { content: [{ type: "text", text: `${name} is empty (0 bytes). Cannot display.` }], isError: true };
       }
+      // The phone gets the full-size image via the escape; the conversation gets
+      // a small copy. Whatever goes in the tool result is written to the session
+      // file and re-sent to the model on EVERY later turn, so full-size plates
+      // (seen: 4MB each, 29MB sessions) bloat history until resume crashes.
       const escLine = osc1337ImageLine({ data, mimeType });
+      const hist = await historyImageCopy(buf, data, mimeType);
       // Store by dimensions (exact match with pi-tui's placeholder) AND by MIME
       // type (fallback when dimensions don't match due to wrapping or width mismatch).
+      // The placeholder prints the dims of the image in the RESULT, i.e. the copy.
       if (escLine) {
-        const dimsKey = imageDimsKey(buf, mimeType);
+        const dimsKey = imageDimsKey(Buffer.from(hist.data, "base64"), hist.mimeType);
         if (dimsKey) inlineImageStore().set(dimsKey, escLine);
         // MIME-type fallback key — used when dimension lookup fails.
         inlineImageStore().set(`mime:${mimeType}`, escLine);
@@ -3449,7 +3599,7 @@ export default function (pi: ExtensionAPI) {
       return {
         content: [
           { type: "text", text: note },
-          { type: "image", data, mimeType },
+          { type: "image", data: hist.data, mimeType: hist.mimeType },
         ],
       };
     },

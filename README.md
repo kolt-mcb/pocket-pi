@@ -97,7 +97,7 @@ Works out of the box; environment variables on the host tweak it:
 
 | Variable | Default | Effect |
 |---|---|---|
-| `PI_REMOTE_WIDTH_CACHE` | — | `1` enables a width-keyed render cache on pi-tui's text components. The mirror renders each frame a second time at the phone's width; the cache stops the two widths from evicting each other's single cache slot. Roughly halves render cost on long sessions. |
+| `PI_REMOTE_WIDTH_CACHE` | on | A width-keyed render cache on pi-tui's text components. The mirror renders each frame a second time at the phone's width; without the cache the two widths evict each other's single cache slot, so every render re-wraps and re-parses the whole transcript. Roughly halves render cost on long sessions. `0` turns it off; `force` applies it without the startup self-test. |
 | `PI_REMOTE_DEBUG` | — | `1` prints per-second mirror render/throughput counters. |
 
 </details>
