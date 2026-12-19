@@ -962,6 +962,12 @@ function pendingHistory(): Map<WebSocket, NodeJS.Timeout> {
 function mirrorClientState(): Map<WebSocket, { agentId: string; lines: string[]; width: number; height: number; lastSentAt: number }> {
   return ((RC as any).mirrorClientState ??= new Map<WebSocket, { agentId: string; lines: string[]; width: number; height: number; lastSentAt: number }>());
 }
+
+/** Peer ids whose history a phone asked for (get_history with a peer target)
+ *  → the client sockets awaiting the relayed history. Cleared on delivery. */
+function historyRequesters(): Map<string, Set<WebSocket>> {
+  return ((RC as any).historyRequesters ??= new Map<string, Set<WebSocket>>());
+}
 // Per-client minimum interval (ms) before the next frame, scaled by how much data
 // is already queued on its socket. Zero backlog → base rate; grows from there.
 function clientSendInterval(bufferedAmount: number): number {
@@ -2077,18 +2083,21 @@ function pushHistoryMessage(
   }
 }
 
-function sendHistory(ws: WebSocket): void {
-  if (ws.readyState !== 1 || mode !== "host" || !selfSm) return;
-  // Walk the current branch root→leaf. getBranch() keeps pre-compaction message
-  // entries (a compaction only inserts a summary marker in the chain), so this
-  // is the full scrollback — unlike buildSessionContext(), which collapses
-  // everything before a compaction into the summary.
+/** Walk the current session branch root→leaf and shape the history payload's
+ *  items. Shared by the host's sendHistory() and the peer's route_history
+ *  relay — a peer's "own session" is its selfSm regardless of mode. */
+function buildHistoryItems(): { items: Record<string, unknown>[]; sessionId?: string } | null {
+  if (!selfSm) return null;
+  // getBranch() keeps pre-compaction message entries (a compaction only
+  // inserts a summary marker in the chain), so this is the full scrollback —
+  // unlike buildSessionContext(), which collapses everything before a
+  // compaction into the summary.
   let entries: any[] = [];
   try {
     entries = (selfSm.getBranch?.() as any[]) ?? [];
   } catch (e: any) {
-    console.warn(`sendHistory: getBranch failed: ${e?.message ?? e}`);
-    return;
+    console.warn(`buildHistoryItems: getBranch failed: ${e?.message ?? e}`);
+    return null;
   }
   const theme = selfUi?.theme;
   const items: Record<string, unknown>[] = [];
@@ -2114,11 +2123,18 @@ function sendHistory(ws: WebSocket): void {
 
   let sessionId: string | undefined;
   try { sessionId = selfSm.getSessionId?.(); } catch { /* ignore */ }
+  return { items, sessionId };
+}
+
+function sendHistory(ws: WebSocket): void {
+  if (ws.readyState !== 1 || mode !== "host" || !selfSm) return;
+  const built = buildHistoryItems();
+  if (!built) return;
   ws.send(JSON.stringify({
     type: "history",
     agentId: SELF_AGENT_ID,
-    sessionId,
-    messages: items,
+    sessionId: built.sessionId,
+    messages: built.items,
   }));
 }
 
@@ -3005,6 +3021,27 @@ function handleHostCmd(cmd: Record<string, unknown>, pi: ExtensionAPI, ws: WebSo
       if (!mirrorOnly) sendHistory(ws);
       break;
     }
+    case "get_history": {
+      // Opt-in history replay for mirror-only clients (the Android app):
+      // it uses the message text to place per-reply read-aloud anchors in
+      // the mirror. Target-aware: a client mirroring a PEER gets that peer's
+      // history (relayed through the peer), not the host's own session —
+      // phones mirror peer sessions as readily as the host's.
+      const requested = typeof cmd.agentId === "string" ? cmd.agentId : "";
+      const target = requested || mirrorTargets().get(ws) || "";
+      if (target && target !== SELF_AGENT_ID) {
+        const peerWs = peerConns.get(target);
+        if (peerWs?.readyState === 1) {
+          let reqs = historyRequesters().get(target);
+          if (!reqs) { reqs = new Set(); historyRequesters().set(target, reqs); }
+          reqs.add(ws);
+          peerWs.send(JSON.stringify({ type: "route_history" }));
+          break;
+        }
+      }
+      sendHistory(ws);
+      break;
+    }
     case "mirror": {
       // Subscribe/unsubscribe this client to composed-screen frames of one
       // agent: the host itself (default) or any connected peer pi.
@@ -3123,6 +3160,23 @@ function handleHostCmd(cmd: Record<string, unknown>, pi: ExtensionAPI, ws: WebSo
         if (payload.type === "turn_start" && typeof payload.turnIndex === "number") {
           agent.turnIndex = payload.turnIndex;
         }
+      }
+      if (payload.type === "history") {
+        // A phone asked for this peer's history (get_history with a peer
+        // target): re-tag with this peer's id and forward to every socket
+        // that requested it.
+        const reqs = historyRequesters().get(sourceAgentId);
+        if (reqs && reqs.size > 0) {
+          const msg = JSON.stringify({
+            type: "history",
+            agentId: sourceAgentId,
+            sessionId: payload.sessionId,
+            messages: payload.messages,
+          });
+          for (const cws of reqs) if (cws.readyState === 1) cws.send(msg);
+          reqs.clear();
+        }
+        break;
       }
       if (payload.type === "mirror_frame" || payload.type === "mirror_diff") {
         // Screen frames are high-volume and per-viewer: send only to clients
@@ -3488,6 +3542,20 @@ function handlePeerInbound(msg: Record<string, unknown>, pi: ExtensionAPI): void
       // Host lost (or never had) our frame base — restart from a keyframe.
       lastUpstreamFrame = null;
       if (peerMirrorOn) sendMirrorFrame();
+      break;
+    }
+    case "route_history": {
+      // The host is relaying a phone's history request for OUR screen: send
+      // our session's history upstream; the host re-tags it with our agent id
+      // and forwards it to the requester (see historyRequesters()).
+      const built = buildHistoryItems();
+      if (built && peerSock?.readyState === 1) {
+        peerSock.send(JSON.stringify({
+          type: "peer_event",
+          agentId: SELF_AGENT_ID,
+          payload: { type: "history", sessionId: built.sessionId, messages: built.items },
+        }));
+      }
       break;
     }
     case "route_shutdown": {
