@@ -946,6 +946,14 @@ function mirrorTargets(): Map<WebSocket, string> {
 function clientCaps(): Map<WebSocket, { mirrorOnly: boolean; diff: boolean; deflate: boolean; mirrorImages: boolean }> {
   return ((RC as any).clientCaps ??= new Map<WebSocket, { mirrorOnly: boolean; diff: boolean; deflate: boolean; mirrorImages: boolean }>());
 }
+// Per-client viewport width (columns), from each client's `viewport` message.
+// The mirror renders ONE frame for every viewer, so the render width is derived
+// from all of these (see effectiveClientCols) instead of last-writer-wins: two
+// devices at different widths used to overwrite each other on every report,
+// and the width stayed stuck at a departed client's value.
+function clientViewports(): Map<WebSocket, number> {
+  return ((RC as any).clientViewports ??= new Map<WebSocket, number>());
+}
 // Pending history-replay timers, so a `client_hello` can cancel the deferred
 // send before it fires (and so we can clear it on disconnect).
 function pendingHistory(): Map<WebSocket, NodeJS.Timeout> {
@@ -1366,6 +1374,33 @@ function requestMirrorFrame(): void {
   mirrorDirty = true;
 }
 
+/** Host: the render width for all viewers — the NARROWEST connected client, so
+ *  every screen fits and no client can flip the width under another. With no
+ *  reporting client left, keep the current width (nothing to re-render for). */
+function effectiveClientCols(): number {
+  let min = 0;
+  for (const [ws, cols] of clientViewports()) {
+    if (ws.readyState !== 1) continue;
+    if (min === 0 || cols < min) min = cols;
+  }
+  return min || clientCols;
+}
+
+/** Host: switch the render width; re-renders and tells peers. False if unchanged. */
+function applyClientCols(next: number): boolean {
+  if (next === clientCols) return false;
+  clientCols = next;
+  requestMirrorFrame(); // re-render at the new phone width if mirroring us
+  // Peers render their own streams but never see viewport messages —
+  // forward the width so their output fits the device too.
+  for (const peerWs of peerConns.values()) {
+    if (peerWs.readyState === 1) {
+      peerWs.send(JSON.stringify({ type: "route_viewport", cols: next }));
+    }
+  }
+  return true;
+}
+
 // The TUI's handleInput expects ONE keystroke event per call (a keybinding
 // match is exact, not a scan): a run of control bytes in a single chunk —
 // e.g. the app's autocorrect repair sending DEL×3 as "\x7f\x7f\x7f" — matches
@@ -1574,7 +1609,12 @@ function sendFrameToClient(ws: WebSocket, f: OutFrame): void {
 
 /** Send OUR screen: to clients mirroring us (host mode) or upstream (peer mode). */
 function sendMirrorFrame(only?: WebSocket): void {
-  if (!lastMirrorFrame && !renderMirrorNow()) return; // ensure a frame exists
+  // Ensure a frame exists AT THE CURRENT WIDTH. A cached frame from before a
+  // width change (another client's width, or a peer's pre-subscribe width)
+  // made every subscribe/tab switch flash a too-wide frame, then snap back
+  // once the pump re-rendered. If the re-render fails, the stale frame still
+  // beats a blank view.
+  if ((!lastMirrorFrame || lastMirrorFrame.width !== clientCols) && !renderMirrorNow() && !lastMirrorFrame) return;
   if (mode === "peer") {
     if (peerMirrorOn && peerSock?.readyState === 1) {
       peerSock.send(JSON.stringify({ type: "peer_event", agentId: SELF_AGENT_ID, payload: upstreamFramePayload() }));
@@ -2671,6 +2711,8 @@ function startHost(pi: ExtensionAPI, onBindFail: () => void): void {
         mirrorTargets().delete(ws);
         clientCaps().delete(ws);
         mirrorClientState().delete(ws);
+        // A narrower client leaving lets the rest go back to their own width.
+        if (clientViewports().delete(ws)) applyClientCols(effectiveClientCols());
         const ht = pendingHistory().get(ws);
         if (ht) { clearTimeout(ht); pendingHistory().delete(ws); }
         if (target) maybeStopPeerMirror(target);
@@ -3086,22 +3128,13 @@ function handleHostCmd(cmd: Record<string, unknown>, pi: ExtensionAPI, ws: WebSo
       // components to fit the device. Clamp to a sane range.
       const cols = Number(cmd.cols);
       if (!Number.isFinite(cols)) break;
-      const next = Math.max(20, Math.min(400, Math.floor(cols)));
-      if (next === clientCols) break;
-      clientCols = next;
-      requestMirrorFrame(); // re-render at the new phone width if mirroring us
+      clientViewports().set(ws, Math.max(20, Math.min(400, Math.floor(cols))));
+      if (!applyClientCols(effectiveClientCols())) break;
       // Streams are rendered at the width current when each message was sent;
       // a width change re-renders the whole scrollback via a history replay —
       // but skip it for mirror-only clients, who never render that scrollback
       // (this re-send was doubling the connect-time history cost on width report).
       if (!clientCaps().get(ws)?.mirrorOnly) sendHistory(ws);
-      // Peers render their own streams but never see viewport messages —
-      // forward the width so their output fits the device too.
-      for (const peerWs of peerConns.values()) {
-        if (peerWs.readyState === 1) {
-          peerWs.send(JSON.stringify({ type: "route_viewport", cols: next }));
-        }
-      }
       break;
     }
     case "peer_hello": {
